@@ -16,28 +16,58 @@ Spark v2 — Arch and Artix desktop setup
   sudo bash spark_v2.sh --fresh --user alice --xserver xorg
   sudo bash spark_v2.sh --update --user alice --dotfiles-only
 
-Without options Spark asks for a mode. Updates keep the current X server.
+Run without options for the centered menu. Without root it opens in dry-run mode.
+  --ui                Use the menu with command-line options.
+  --plain             Use line prompts and plain output.
   --fresh             Create a new account. Refuses existing users and homes.
   --update            Keep account, shell, system settings and browser profiles.
   --user NAME         Target account. Defaults to the invoking user for updates.
   --xserver CHOICE    keep (update default), xorg or xlibre. Switching needs consent.
+  --conflicts MODE    replace (default), review or keep for dotfile conflicts.
   --dotfiles-only     Update home configuration only. Requires git and python3.
-  --dry-run           Offline plan. No writes, downloads or privilege changes.
+  --dry-run           Fetch package list from GitHub and preview without installing.
   --help              Show this text.
 
-Start with a current system and synchronized package databases. Review package
-prompts and AUR builds in an interactive terminal. Fresh Artix setup may ask
-to enable Arch extra. Spark never enables testing repositories automatically.
-Updates add missing files. Each conflicting file defaults to keeping your copy.
+Start with a current system and synchronized package databases. Routine package and
+AUR installs use --noconfirm. Review the selected groups before applying.
+Fresh Artix setup may ask to enable Arch extra. Spark never enables testing
+repositories automatically.
+Updates add missing files and automatically back up and replace local edits.
+Press L during installation to toggle the live log. Passwords may still be needed.
 Replacements are backed up in ~/.local/state/spark/backups/ under the target user.
+Full runs replace local st, dwm, dmenu and dwmblocks checkouts, including local
+edits, with the latest GitHub default branches. Each successful replacement
+retains one previous checkout in ~/.local/src/.spark-previous/PROJECT/source
+and the previous /usr/local files in /var/lib/spark/previous/PROJECT/.
+The next successful replacement discards the older backup.
 No unattended system upgrades, forced package removals or forced Git resets.
 HELP
 }
 
-die() { printf 'Spark stopped. %s\n' "$*" >&2; exit 1; }
+ui_active=0
+ui_close() {
+    if (( ui_active )); then
+        printf '\033[0m\033[?25h\033[?1049l'
+        ui_active=0
+    fi
+}
+die() {
+    if [[ -z ${output-} ]]; then
+        ui_close
+        printf 'Spark stopped. %s\n' "$*" >&2
+    else
+        stopped=$*
+        printf 'Spark stopped. %s\n' "$*" >> "$output"
+    fi
+    exit 1
+}
 log() { printf '%s\n' "$*" | tee -a "$report"; }
-problem() { failures+=("$*"); log "FAILED  $*"; }
-skip() { skipped+=("$*"); log "SKIPPED  $*"; }
+problem() {
+    failures+=("$*")
+    failed_steps+=" $step "
+    log "FAILED  $*"
+    status "Error recorded. See the log."
+}
 ask() {
     local reply
     read -r -p "$1 [y/N] " reply </dev/tty || die "No answer received."
@@ -50,7 +80,7 @@ as_user() {
 }
 installed() { pacman -Qq -- "$1" >/dev/null 2>&1; }
 require_pkg() {
-    pacman -S --needed -- "$@" || die "Could not install required packages ($*)."
+    pacman -S --needed --noconfirm -- "$@" || die "Could not install required packages ($*)."
 }
 # The first two fields never contain commas. Descriptions can contain commas.
 parse_packages() {
@@ -72,8 +102,29 @@ parse_packages() {
                 ;;
             *) return 1 ;;
         esac
-    done < "$1"
-    (( ${#projects[@]} && ${#packages[@]} ))
+    done
+    # Always build all four forks exactly once, even with an older manifest.
+    (( ${#projects[@]} && ${#packages[@]} )) || return 1
+    projects=(https://github.com/jameswexler1/{dwmblocks,dmenu,st,dwm}.git)
+}
+
+# Both paths validate the same response. Only live runs retain a copy.
+load_packages() {
+    local csv url="https://raw.githubusercontent.com/jameswexler1/Spark/master/static/$manifest"
+    command -v curl >/dev/null || die "curl is required to fetch $manifest from GitHub."
+    printf 'Fetching %s from GitHub...\n' "$manifest"
+    csv=$(curl -qfsSL --connect-timeout 10 --max-time 60 "$url") ||
+        die "Could not download $url. Check the connection and retry."
+    parse_packages <<< "$csv" || die "Malformed or unsupported package list from $url."
+    if (( ! dry )); then
+        printf '%s\n' "$csv" > "$run/packages.csv" || die "Cannot save the package list."
+    fi
+    # The published lists may lag the desktop configuration.
+    if ! installed python-pywal && [[ " ${packages[*]} " != *" python-pywal "* ]]; then
+        if pacman -Si python-pywal >/dev/null 2>&1; then packages+=(python-pywal)
+        else aur+=(python-pywal); fi
+    fi
+    filter_packages
 }
 
 plan() {
@@ -131,6 +182,10 @@ plan() {
         manifest=progs.csv
         [[ $server != xlibre ]] || manifest="xlibre/${distro}progs.csv"
     fi
+    (( ui_active )) || show_plan
+}
+
+show_plan() {
     printf 'Spark v2 | %s | %s | %s (%s)\n' "$mode" "$distro" "$account" "$home"
     if [[ $mode == fresh ]]; then
         echo 'Create account with zsh, prompt for a password and configure sudo.'
@@ -139,16 +194,26 @@ plan() {
     fi
     if (( ! dots )); then
         printf 'Display server %s -> %s. Package list: %s\n' "$current" "$server" "$manifest"
-        echo 'Install missing packages and update clean, matching Git builds by fast-forward.'
+        local index
+        for index in "${!groups[@]}"; do
+            (( selected[index] )) || printf 'Excluded from package requests: %s\n' "${groups[index]}"
+        done
+        echo 'Install missing packages and rebuild st, dwm, dmenu and dwmblocks from GitHub.'
+        echo 'Replace local source trees including edits. Keep one previous version per project.'
+        echo 'Backups: ~/.local/src/.spark-previous/ and /var/lib/spark/previous/'
     fi
-    echo 'Copy sparkrice/main. Ask before replacing files and back up accepted changes.'
+    case $conflicts in
+        keep) echo 'Add missing dotfiles and keep local edits.' ;;
+        review) echo 'Copy sparkrice/main. Ask before replacing files and back up accepted changes.' ;;
+        replace) echo 'Back up and replace conflicting dotfiles without further prompts.' ;;
+    esac
 }
 
 new_user() {
     local policy
     getent group wheel >/dev/null || groupadd wheel || die "Could not create wheel."
     useradd -m -d "$home" -G wheel -s /bin/zsh "$account" || die "Could not create account."
-    passwd "$account" || die "Account created. Set its password before continuing."
+    prompt_task "Set password for $account" terminal passwd "$account" || die "Account created. Set its password before continuing."
     # Grant ordinary password-authenticated sudo to the new account only.
     policy=/etc/sudoers.d/80-spark-$account
     [[ ! -e $policy && ! -L $policy ]] || die "Sudo policy already exists."
@@ -188,7 +253,12 @@ setup_packages() {
     done
     if (( ${#missing[@]} )); then
         log "Installing missing packages: ${missing[*]}"
-        if ! pacman -S --needed -- "${missing[@]}"; then
+        status "Installing ${#missing[@]} repository packages"
+        local -a install_cmd=(pacman -S --needed --noconfirm)
+        if [[ $current != none && $current != "$server" ]]; then
+            install_cmd=(prompt_task 'Review display server change' terminal pacman -S --needed)
+        fi
+        if ! "${install_cmd[@]}" -- "${missing[@]}"; then
             for pkg in "${missing[@]}"; do
                 installed "$pkg" || problem "$pkg"
             done
@@ -202,7 +272,7 @@ setup_packages() {
     if ! as_user sh -c 'command -v yay' >/dev/null; then
         log "Building yay as $account. Package installation may prompt for this user's sudo password."
         if ! as_user git clone --depth 1 https://aur.archlinux.org/yay.git "$work/yay" ||
-           ! as_user bash -c 'cd "$1" && makepkg -si --needed' _ "$work/yay"; then
+           ! prompt_task "Building yay" auth as_user bash -c 'cd "$1" && makepkg -si --needed --noconfirm' _ "$work/yay"; then
             problem "yay bootstrap failed. AUR packages were skipped."
             return 0
         fi
@@ -210,44 +280,165 @@ setup_packages() {
     for pkg in "${aur[@]}"; do
         installed "$pkg" && continue
         log "Installing AUR package $pkg"
-        as_user yay -S --needed -- "$pkg" || problem "AUR $pkg"
+        prompt_task "Installing $pkg from AUR" auth as_user yay -S --needed --noconfirm -- "$pkg" || problem "AUR $pkg"
     done
 }
 
-# A local branch or remote change is a reason to stop this build, not to reset it.
+# Run in the target account. Stage on the destination filesystem so that
+# replacing the checkout preserves the entire old tree, including .git.
+publish_checkout() {
+    as_user python3 - "$home" "$1" "$2" "$3" <<'PY'
+import os, shutil, sys, tempfile
+from pathlib import Path
+
+home, clone, terminfo = map(Path, sys.argv[1:4])
+name = sys.argv[4]
+src = home / '.local/src'
+repo = src / name
+store = src / '.spark-previous'
+previous = store / name
+for folder in (home / '.local', src, store):
+    if folder.is_symlink():
+        sys.exit(f'Refusing symlinked directory {folder}')
+    folder.mkdir(mode=0o700, exist_ok=True)
+if previous.is_symlink() or (previous.exists() and not (previous / '.spark-backup').is_file()):
+    sys.exit(f'Unrecognized backup directory {previous}')
+if repo.is_symlink() or (repo.exists() and not repo.is_dir()):
+    sys.exit(f'Expected a source directory at {repo}')
+if (repo / '.git').is_file() or (repo / '.git/worktrees').exists():
+    sys.exit(f'Move linked Git worktrees before replacing {repo}')
+
+with tempfile.TemporaryDirectory(dir=store, ignore_cleanup_errors=True) as tmp:
+    incoming = Path(tmp) / 'checkout'
+    shutil.copytree(clone, incoming, symlinks=True)
+    changes = [(incoming, repo, Path('source'))]
+    if name == 'st':
+        for item in terminfo.glob('*/*'):
+            if item.is_symlink() or item.parent.is_symlink() or not item.is_file():
+                sys.exit('Unexpected terminfo entry')
+            rel = Path('.terminfo') / item.relative_to(terminfo)
+            dest = home / rel
+            if (home / '.terminfo').is_symlink() or dest.parent.is_symlink() or dest.is_symlink():
+                sys.exit(f'Unsafe terminfo path {dest}')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staged = Path(tmp) / rel
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(item, staged)
+            changes.append((staged, dest, rel))
+
+    # Never include originals in automatic temporary directory cleanup.
+    saved = Path(tempfile.mkdtemp(prefix=name + '-', dir=store))
+    undo = []
+    retired = Path(tmp) / 'retired'
+    try:
+        (saved / '.spark-backup').touch()
+        for new, dest, rel in changes:
+            if dest.exists():
+                old = saved / rel
+                old.parent.mkdir(parents=True, exist_ok=True)
+                dest.rename(old)
+                undo.append((old, dest))
+            new.rename(dest)
+            undo.append((dest, new))
+        if previous.exists():
+            previous.rename(retired)
+            undo.append((retired, previous))
+        saved.rename(previous)
+    except BaseException:
+        for original, dest in reversed(undo):
+            original.rename(dest)
+        shutil.rmtree(saved)
+        raise
+PY
+}
+
+prepare_build_backup() {
+    local pending=$1 staging=$2 file
+    shift 2
+    mkdir "$pending/files" "$pending/new" || return 1
+    for file in "$@"; do
+        [[ -s $staging/usr/local/$file && -f $staging/usr/local/$file &&
+           ! -L $staging/usr/local/$file ]] || return 1
+        as_user cat "$staging/usr/local/$file" > "$pending/new/${file##*/}" || return 1
+        [[ -s $pending/new/${file##*/} ]] || return 1
+        if [[ -e /usr/local/$file || -L /usr/local/$file ]]; then
+            [[ -f /usr/local/$file || -L /usr/local/$file ]] || return 1
+            mkdir -p "$pending/files/${file%/*}" &&
+                cp -a -- "/usr/local/$file" "$pending/files/$file" || return 1
+        fi
+    done
+}
+
+# Root only handles a fixed list of installed files. Read the build outputs
+# as the target account, then replace each file by rename.
+publish_build() {
+    local project=$1 clone=$2 staging=$3
+    shift 3
+    local store=/var/lib/spark/previous file perm temp pending previous
+    local -a changed=()
+    previous="$store/$project"
+    install -d -m 700 "$store" || return 1
+    pending=$(mktemp -d "$store/.$project.XXXXXXXX") || return 1
+    if ! prepare_build_backup "$pending" "$staging" "$@"; then
+        rm -rf -- "$pending"
+        return 1
+    fi
+    if [[ -d $previous ]]; then mv -T "$previous" "$pending/retired" || return 1; fi
+    if ! mv -T "$pending/files" "$previous"; then
+        [[ ! -d $pending/retired ]] || mv -T "$pending/retired" "$previous"
+        return 1
+    fi
+    for file in "$@"; do
+        perm=644
+        [[ $file != bin/* ]] || perm=755
+        mkdir -p "/usr/local/${file%/*}" || break
+        temp=$(mktemp "/usr/local/${file%/*}/.spark.XXXXXXXX") || break
+        if ! install -m "$perm" "$pending/new/${file##*/}" "$temp" ||
+           ! mv -fT "$temp" "/usr/local/$file"; then
+            rm -f -- "$temp"
+            break
+        fi
+        changed+=("$file")
+    done
+    if (( ${#changed[@]} != $# )) ||
+       ! publish_checkout "$clone" "$staging/terminfo" "$project"; then
+        echo "Restoring $project from $previous" >&2
+        for file in "${changed[@]}"; do
+            if [[ -e $previous/$file || -L $previous/$file ]]; then
+                cp -a --remove-destination "$previous/$file" "/usr/local/$file" || return 1
+            else
+                rm -f -- "/usr/local/$file" || return 1
+            fi
+        done
+        mv -T "$previous" "$pending/files" || return 1
+        if [[ -d $pending/retired ]]; then mv -T "$pending/retired" "$previous" || return 1; fi
+        rm -rf -- "$pending"
+        return 1
+    fi
+    rm -rf -- "$pending" || echo "Check retired files in $pending" >&2
+    log "Previous $project: $home/.local/src/.spark-previous/$project and $previous"
+}
+
 build_project() {
-    local url=$1 project repo remote branch advertised status ref staging file build
+    local url=$1 project repo clone staging build revision remote
     local -a files
     project=${url##*/}
     project=${project%.git}
     repo="$home/.local/src/$project"
+    clone="$work/clone-$project"
     staging="$work/stage-$project"
-    if [[ -e $repo || -L $repo ]]; then
-        [[ ! -L $repo && -d $repo/.git ]] || { skip "$project: not a standalone checkout"; return; }
-        remote=$(as_user git -C "$repo" remote get-url origin) || { skip "$project: no origin"; return; }
-        remote=${remote/git@github.com:/https://github.com/}
-        [[ ${remote%.git} == "${url%.git}" ]] || { skip "$project: different origin"; return; }
-        status=$(as_user git -C "$repo" status --porcelain --untracked-files=normal) || return 1
-        [[ -z $status ]] || { skip "$project: uncommitted changes"; return; }
-        branch=$(as_user git -C "$repo" symbolic-ref --quiet --short HEAD) ||
-            { skip "$project: detached HEAD"; return; }
-        advertised=$(as_user git ls-remote --symref "$url" HEAD) || return 1
-        ref=$(awk '$1=="ref:" {print $2}' <<< "$advertised")
-        [[ $ref == "refs/heads/$branch" ]] || { skip "$project: branch $branch differs from default"; return; }
-        as_user git -C "$repo" fetch --no-tags "$url" "$ref" || return 1
-        as_user git -C "$repo" merge-base --is-ancestor HEAD FETCH_HEAD ||
-            { skip "$project: local commits or divergent history"; return; }
-        as_user git -C "$repo" merge --ff-only FETCH_HEAD || return 1
-    else
-        as_user git clone --single-branch "$url" "$repo" || return 1
-    fi
-
-    # Compile and stage as the target user. Only copy known outputs as root.
     build="$work/build-$project"
-    as_user mkdir -p "$staging" "$build" || return 1
-    as_user git -C "$repo" archive HEAD | as_user tar -x -C "$build" || return 1
+    as_user git clone "$url" "$clone" || return 1
+    revision=$(as_user git -C "$clone" rev-parse --short HEAD) || return 1
+    # Keep SSH push access when replacing a checkout of the same fork.
+    remote=$(as_user git -C "$repo" config --get remote.origin.url 2>/dev/null) || remote=
+    if [[ ${remote%.git} == "git@github.com:jameswexler1/$project" ]]; then
+        as_user git -C "$clone" remote set-url origin "$remote" || return 1
+    fi
+    as_user mkdir -p "$staging/terminfo" "$build" || return 1
+    as_user git -C "$clone" archive HEAD | as_user tar -x -C "$build" || return 1
     as_user make -C "$build" || return 1
-    as_user env TERMINFO="$home/.terminfo" make -C "$build" install \
+    as_user env TERMINFO="$staging/terminfo" make -C "$build" install \
         DESTDIR="$staging" PREFIX=/usr/local MANPREFIX=/usr/local/share/man || return 1
     case "$project" in
         st) files=(bin/st bin/st-copyout bin/st-urlhandler share/man/man1/st.1) ;;
@@ -256,27 +447,25 @@ build_project() {
         dwmblocks) files=(bin/dwmblocks) ;;
         *) return 1 ;;
     esac
-    for file in "${files[@]}"; do
-        [[ -s $staging/usr/local/$file && -f $staging/usr/local/$file &&
-           ! -L $staging/usr/local/$file ]] || return 1
-    done
-    local perm
-    for file in "${files[@]}"; do
-        perm=644
-        [[ $file != bin/* ]] || perm=755
-        install -D -m "$perm" "$staging/usr/local/$file" "/usr/local/$file" || return 1
-    done
-    log "Installed $project at $(as_user git -C "$repo" rev-parse --short HEAD)"
+    publish_build "$project" "$clone" "$staging" "${files[@]}" || return 1
+    (( rebuilt += 1 ))
+    log "Installed $project at $revision"
 }
 
 # This entire file operation runs unprivileged. Never copy a checkout's .git
 # or follow a destination directory symlink into an unrelated location.
+sync_files() {
+    sync_home "$work/dotfiles" | tee -a "$report"
+}
 sync_home() {
-    as_user python3 - "$1" "$home" <<'PY'
+    as_user python3 - "$1" "$home" "$conflicts" <<'PY'
 import os, shutil, stat, sys, tempfile
 from pathlib import Path
 
-src, home = map(Path, sys.argv[1:])
+src, home = map(Path, sys.argv[1:3])
+policy = sys.argv[3]
+if policy not in ('keep', 'review', 'replace'):
+    sys.exit('Unknown conflict policy')
 os.umask(0o077)
 backup = None
 added = changed = kept = same = 0
@@ -340,14 +529,18 @@ for root, dirs, names in os.walk(src):
             if equivalent(a, b):
                 same += 1
                 continue
-            with open('/dev/tty', 'r') as tty, open('/dev/tty', 'w') as prompt:
-                print(f'Replace {str(rel)!r} after backup? [y/N] ', end='', flush=True, file=prompt)
-                reply = tty.readline()
-            if not reply:
-                sys.exit('Terminal disconnected')
-            if reply.strip().lower() not in ('y', 'yes'):
+            if policy == 'keep':
                 kept += 1
                 continue
+            if policy == 'review':
+                with open('/dev/tty', 'r') as tty, open('/dev/tty', 'w') as prompt:
+                    print(f'Replace {str(rel)!r} after backup? [y/N] ', end='', flush=True, file=prompt)
+                    reply = tty.readline()
+                if not reply:
+                    sys.exit('Terminal disconnected')
+                if reply.strip().lower() not in ('y', 'yes'):
+                    kept += 1
+                    continue
             if backup is None:
                 folder = home / '.local/state/spark/backups'
                 if not ensure_parent(folder / 'placeholder'):
@@ -393,18 +586,599 @@ fresh_profile() {
 }
 
 cleanup() {
+    stop_monitor
+    if (( ui_active )); then ui_close >/dev/tty; fi
+    if [[ -n $stopped ]]; then printf 'Spark stopped. %s\n' "$stopped" >/dev/tty; fi
     if [[ -n $work && $work == /tmp/spark-user.* ]]; then
         as_user rm -rf -- "$work" || printf 'Check temporary directory %s\n' "$work" >&2
     fi
     if [[ -n $run && $run == /var/log/spark/run.* ]]; then
-        printf 'Spark report saved in %s\n' "$report"
+        if [[ -n $output ]]; then
+            printf 'Spark report: %s\nInstallation log: %s\n' "$report" "$output" >/dev/tty
+        else
+            printf 'Spark report saved in %s\n' "$report"
+        fi
     fi
 }
 
+ui_palette() {
+    # Palette: charcoal, warm white, amber and mint.
+    esc=$'\033'
+    reset=$'\033[0m'
+    bg= ink= muted= line= amber= green= highlight= badge= bold=
+    if [[ ! -v NO_COLOR ]]; then
+        bold=$'\033[1m'
+        if [[ ${COLORTERM-} == truecolor || ${COLORTERM-} == 24bit || $TERM == st* ]]; then
+            bg=$'\033[48;2;26;30;38m'
+            ink=$'\033[38;2;238;240;244m'
+            muted=$'\033[38;2;166;178;197m'
+            line=$'\033[38;2;79;91;112m'
+            amber=$'\033[38;2;255;186;98m'
+            green=$'\033[38;2;122;222;180m'
+            highlight=$'\033[48;2;255;186;98;38;2;29;26;27m'
+            badge=$'\033[48;2;59;47;36;38;2;255;196;123m'
+        else
+            ink=$'\033[37m'; muted=$'\033[37m'; line=$'\033[90m'
+            amber=$'\033[93m'; green=$'\033[92m'
+            highlight=$'\033[43;30m'; badge=$'\033[33m'
+        fi
+    fi
+    case ${LC_ALL:-${LC_CTYPE:-${LANG-}}} in
+        *UTF-8*|*utf8*|*utf-8*) unicode=1 ;;
+        *) unicode=0 ;;
+    esac
+    [[ $TERM == linux || -v SPARK_ASCII ]] && unicode=0
+    if (( unicode )); then
+        tl=╭ tr=╮ bl=╰ br=╯ hor=─ vert=│ marker=❯ tick=✓
+        full=━ empty=─ star=✦ dot=·
+        logo=(
+            '▄████  ████▄  ▄███▄  ████▄  █  ▄█'
+            '█      █   █  █   █  █   █  █▄█▀ '
+            '▀███▄  ████▀  █████  ████▀  ██▄  '
+            '    █  █      █   █  █  █▄  █ ▀█▄'
+            '████▀  █      █   █  █   █  █   █'
+        )
+    else
+        tl=+ tr=+ bl=+ br=+ hor=- vert='|' marker='>' tick=x
+        full='#' empty=- star='*' dot=.
+        logo=(
+            ' ####  ####    ###   ####   #   #'
+            '#      #   #  #   #  #   #  #  # '
+            ' ###   ####   #####  ####   ###  '
+            '    #  #      #   #  #  #   #  # '
+            '####   #      #   #  #   #  #   #'
+        )
+    fi
+
+}
+
+measure() {
+    resize=0
+    read -r rows cols <<< "$(/usr/bin/stty size <&0)"
+    (( rows > 0 && cols > 0 )) || { rows=24; cols=80; }
+    width=$((cols-2)); (( width > 68 )) && width=68
+    height=21
+    left=$(((cols-width)/2+1))
+    top=$(((rows-height)/2+1))
+    inside=$((width-2))
+    pad=3; (( width < 57 )) && pad=1
+    span=$((inside-2*pad))
+    printf -v spaces '%*s' "$cols" ''
+    rule=${spaces:0:inside}
+    rule=${rule// /$hor}
+    clear=$'\033[2J'
+}
+
+# Each helper draws one complete row in an off-screen string.
+at() {
+    frame+="$esc[$((top+n));${left}H"
+    ((n+=1))
+}
+edge() { at; frame+="$reset$bg$line$1$rule$2$reset"; }
+row() {
+    local text=${1-} tone=${2:-$ink} right=${3-}
+    local tint=${4:-$tone} gap
+    right=${right:0:span-1}
+    gap=$((span-${#text}-${#right}))
+    if ((gap<0)); then
+        text=${text:0:span-${#right}-1}
+        gap=$((span-${#text}-${#right}))
+    fi
+    at
+    frame+="$reset$bg$line$vert${spaces:0:pad}$tone$text${spaces:0:gap}$tint$right"
+    frame+="$reset$bg$line${spaces:0:pad}$vert$reset"
+}
+center() {
+    local size=$(( (span-${#1})/2 ))
+    (( size < 0 )) && size=0
+    row "${spaces:0:size}$1" "${2:-$ink}"
+}
+divider() { row "${rule:0:span}" "$line"; }
+choice() {
+    local i=$1 label=$2 extra=${3-}
+    if (( i == cursor )); then
+        row " $marker  $label" "$highlight$bold" "$extra "
+    else
+        row "    $label" "$ink" "$extra " "$muted"
+    fi
+}
+heading() { row; row "$1" "$bold$ink"; row "$2" "$muted"; row; }
+pair() { row "  $1" "$muted" "$2  " "$ink"; }
+
+modes=('Update existing installation' 'Fresh installation' 'Synchronize dotfiles' 'System diagnostics' 'Exit')
+notes=('Update packages, builds and dotfiles.' 'Set up a new local account.' 'Update configuration files only.' 'Check installed desktop commands.' 'Return to your terminal.')
+groups=('Desktop, shell and tools' 'Music and video' 'Mail, feeds and calendar' 'Documents and LaTeX' 'Printing, scanning and OCR')
+selected=(1 1 1 1 1)
+servers=(xorg xlibre)
+policies=('Keep local files' 'Review conflicts' 'Back up and replace')
+actions=(keep review replace)
+goto() { page=$1; cursor=${2:-0}; }
+
+draw_home() {
+    count=5
+    row
+    for glyph in "${logo[@]}"; do center "$glyph" "$amber$bold"; done
+    center 'Desktop setup' "$muted"
+    row
+    for i in "${!modes[@]}"; do choice "$i" "${modes[i]}"; done
+    row
+    center "${notes[cursor]}" "$muted"
+    helptext='j/k Move   Enter Select   q Quit'
+}
+draw_packages() {
+    count=${#groups[@]}
+    heading 'Choose components' 'Desktop required. Space toggles extras.'
+    total=0
+    for i in "${!groups[@]}"; do
+        box='[ ]'
+        if (( selected[i] )); then box="[$tick]"; ((total+=1)); fi
+        choice "$i" "$box  ${groups[i]}"
+    done
+    row
+    pair 'Selected' "$total of $count"
+    helptext='Space Toggle   Enter Next   Esc Back'
+}
+draw_files() {
+    count=3
+    heading 'Dotfile conflicts' 'New files are always added.'
+    for i in "${!policies[@]}"; do choice "$i" "${policies[i]}"; done
+    row
+    row 'Keep leaves existing files untouched.' "$muted"
+    row 'Review asks about each changed file.' "$muted"
+    row 'Replace saves backups automatically.' "$muted"
+}
+draw_account() {
+    count=1
+    heading 'Target username' "${modes[operation]}"
+    row "  ${account}_" "$highlight"
+    row
+    if [[ $mode == update ]]; then
+        row 'Enter an existing non-root account.' "$muted"
+    else
+        row 'Choose a new account name.' "$muted"
+    fi
+    helptext='Type name   Enter Next   Esc Back'
+}
+draw_server() {
+    count=2
+    heading 'Choose a display server' "Account  $account"
+    choice 0 Xorg
+    choice 1 XLibre
+    row
+    pair 'Installed' "$detected"
+    [[ $mode == fresh ]] && pair 'Shell' 'zsh'
+    pair 'Window manager' 'dwm'
+}
+draw_diagnostics() {
+    count=1
+    heading 'Desktop health' 'Commands available on this system'
+    local item
+    for item in dwm dwmblocks st dmenu nvim setxkbmap git python3; do
+        if command -v "$item" >/dev/null; then
+            row "  $item" "$ink" "$tick Found  " "$green"
+        else
+            row "  $item" "$ink" 'Missing  ' "$amber"
+        fi
+    done
+    row
+    choice 0 'Return to menu'
+    helptext='Enter Menu   Esc Back   q Quit'
+}
+draw_review() {
+    count=2
+    heading 'Review your choices' "${modes[operation]}"
+    pair 'Account' "$account"
+    pair 'System' "$distro"
+    if (( ! dots )); then
+        pair 'Display server' "$current -> $server"
+        row 'Automatic package and AUR installs' "$muted"
+        row 'Replace local builds and source edits' "$amber"
+        row 'Keep one previous copy per project' "$muted"
+        pair 'Component groups' "$total of ${#groups[@]}"
+    fi
+    pair 'Dotfile conflicts' "${policies[policy]}"
+    if (( dry )); then
+        if (( dots )); then choice 0 'Show plan'
+        else choice 0 'Fetch list and show plan'; fi
+        choice 1 'Cancel'
+        center 'No changes. Use sudo for a live run.' "$amber"
+    else
+        choice 0 'Apply changes'
+        choice 1 'Cancel'
+        if [[ $conflicts == replace ]]; then
+            center 'Local edits get backed up and replaced.' "$amber"
+        else
+            center 'Applying changes will modify the system.' "$amber"
+        fi
+    fi
+}
+
+draw() {
+    ((resize)) && measure
+    frame=$clear clear='' n=0
+    if ((rows<height || cols<46)); then
+        small=1
+        local msg='Resize to 46 x 21 or larger.  q Quit'
+        if (( step )); then msg='Resize to 46 x 21 or larger.'; fi
+        ((cols<=${#msg})) && msg='q Quit'
+        ((cols<7)) && msg='q'
+        if (( step && cols < 30 )); then msg='...'; fi
+        printf '%s%s[%d;%dH%s' "$frame" "$esc" "$(((rows+1)/2))" "$(((cols-${#msg})/2+1))" "$msg"
+        return
+    fi
+    small=0
+    edge "$tl" "$tr"
+    row "$star  SPARK   /   v2" "$amber$bold" "$banner" "$badge"
+    divider
+    helptext='j/k Move   Enter Next   Esc Back'
+    case $page in
+        home) draw_home ;;
+        packages) draw_packages ;;
+        files) draw_files ;;
+        server) draw_server ;;
+        review) draw_review ;;
+        diagnostics) draw_diagnostics ;;
+        account) draw_account ;;
+        progress|auth) draw_progress ;;
+        log) draw_log ;;
+        result) draw_result ;;
+        prompt) draw_prompt "$prompt_title" ;;
+
+    esac
+    if [[ $page == log && $banner == ' SUMMARY ' ]]; then helptext='L  Summary    Enter  Close'; fi
+    while (( n < height-3 )); do row; done
+    divider
+    center "$helptext" "$muted"
+    edge "$bl" "$br"
+    printf '%s' "$frame"
+}
+
+wizard() {
+    local LC_ALL=C.UTF-8 page cursor key prefix arrow rc operation=0 policy=2
+    local i glyph count box total banner=' LIVE ' detected=none resize=1
+    case $conflicts in keep) policy=0 ;; review) policy=1 ;; esac
+    local locked_mode=$mode locked_server=$server locked_user=$account
+    local default_user=${SUDO_USER:-$(id -un)}
+    [[ $default_user == root ]] && default_user=
+    (( ${#account} <= 32 )) || die "Username exceeds 32 characters."
+    [[ -z $account || $account =~ ^[a-z_][a-z0-9_-]*$ ]] || die 'Invalid username.'
+    [[ $mode != fresh || $dots == 0 ]] || die '--dotfiles-only requires update mode.'
+    (( dots )) && locked_mode=update
+    (( dry )) && banner=' DRY RUN '
+    ui_palette
+    trap ui_close EXIT
+    trap 'exit 130' INT TERM HUP QUIT
+    trap 'resize=1' WINCH
+    ui_active=1
+    printf '\033[?1049h\033[?25l'
+    goto home
+    if [[ -n $locked_mode ]]; then
+        [[ $mode == fresh ]] && operation=1
+        (( dots )) && operation=2
+        goto start
+    fi
+    while :; do
+        if [[ $page == start ]]; then
+            mode=update dots=0 server=$locked_server account=$locked_user
+            (( operation == 1 )) && mode=fresh
+            (( operation == 2 )) && dots=1
+            if [[ -z $account ]]; then
+                [[ $mode == update ]] && account=$default_user
+                goto account
+            else
+                goto display
+            fi
+        fi
+        if [[ $page == display ]]; then
+            if (( dots )); then
+                [[ -z $server ]] || die 'Display options cannot be used with dotfiles only.'
+                goto files "$policy"
+            elif [[ -n $locked_server ]]; then
+                goto packages
+            else
+                detected=none
+                if installed xlibre-xserver; then detected=xlibre
+                elif installed xorg-server; then detected=xorg; fi
+                goto server
+                [[ ${server:-$detected} == xlibre ]] && cursor=1
+            fi
+        fi
+        draw
+        while :; do
+            if IFS= read -rsn1 -t 0.5 key; then
+                if [[ $key == "$esc" ]] && IFS= read -rsn1 -t 0.06 prefix; then
+                    key=ignore
+                    if [[ $prefix == '[' || $prefix == O ]] && IFS= read -rsn1 -t 0.06 arrow; then
+                        case $arrow in A) key=up ;; B) key=down ;; D) key=back ;; esac
+                    fi
+                fi
+                break
+            else
+                rc=$?
+                (( rc == 1 )) && exit 0
+                if (( resize )); then key=ignore; break; fi
+            fi
+        done
+        if (( small )); then [[ $key == q ]] && exit 0; continue; fi
+        if [[ $page == account && $key != "$esc" && $key != back ]]; then
+            case $key in
+                '') [[ $account =~ ^[a-z_][a-z0-9_-]*$ && $account != root ]] && goto display ;;
+                $'\177'|$'\b') account=${account%?} ;;
+                $'\025') account= ;;
+                [a-z0-9_-]) (( ${#account} < 32 )) && account+=$key ;;
+            esac
+            continue
+        fi
+        case $key in
+            q|Q) exit 0 ;;
+            j|J|down) cursor=$(((cursor+1)%count)) ;;
+            k|K|up) cursor=$(((cursor+count-1)%count)) ;;
+            "$esc"|back|h)
+                case $page in
+                    home) exit 0 ;;
+                    review) goto files "$policy" ;;
+                    files|packages|server|account|diagnostics)
+                        if [[ $page == files && $dots == 0 ]]; then goto packages
+                        elif [[ $page == packages && -z $locked_server ]]; then goto display
+                        elif [[ $page != account && $page != diagnostics && -z $locked_user ]]; then goto account
+                        elif [[ -z $locked_mode ]]; then goto home "$operation"
+                        else exit 0; fi ;;
+                esac ;;
+            ' ') if [[ $page == packages && $cursor != 0 ]]; then selected[cursor]=$((1-selected[cursor])); fi ;;
+            '')
+                case $page in
+                    home)
+                        operation=$cursor
+                        case $operation in
+                            3) goto diagnostics ;;
+                            4) exit 0 ;;
+                            *) goto start ;;
+                        esac ;;
+                    diagnostics) goto home 3 ;;
+                    server) server=${servers[cursor]}; goto packages ;;
+                    packages) goto files "$policy" ;;
+                    files)
+                        policy=$cursor conflicts=${actions[cursor]}
+                        plan
+                        goto review "$((1-dry))" ;;
+                    review)
+                        (( cursor == 0 )) || exit 0
+                        if (( dry )); then
+                            ui_close
+                            trap - EXIT INT TERM HUP WINCH QUIT
+                            show_plan
+                        fi
+                        return 0 ;;
+                esac ;;
+        esac
+    done
+}
+
+# These switches only filter explicit manifest entries. Dependencies are
+# still resolved by pacman and yay. Unclassified entries stay in the core.
+filter_packages() {
+    local list pkg group
+    local -a chosen
+    for list in packages aur; do
+        local -n entries=$list
+        chosen=()
+        for pkg in "${entries[@]}"; do
+            case $pkg in
+                mpd|mpc|mpv|ncmpcpp|yt-dlp|pipe-viewer*|mediainfo) group=1 ;;
+                abook|calcurse|newsboat|mutt-wizard*) group=2 ;;
+                pandoc*|texlive*|zathura*|poppler) group=3 ;;
+                tesseract*|simple-scan|cups|ocrmypdf) group=4 ;;
+                *) group=0 ;;
+            esac
+            (( selected[group] )) && chosen+=("$pkg")
+        done
+        entries=("${chosen[@]}")
+    done
+}
+
+# The installer stays in the foreground. Only the renderer reads navigation
+# keys, and it yields the terminal entirely for authentication and review.
+monitor= step=0 detail= stopped= failed_steps= view=progress
+phases=('Checking requirements' 'Fetching dotfiles' 'Installing packages'
+        'Building desktop programs' 'Synchronizing dotfiles' 'Checking installation')
+
+draw_progress() {
+    local i tone symbol part done_count=$((step-1)) size=${#phases[@]}
+    local filled a b label title="Updating $account"
+    [[ $mode == fresh ]] && title="Setting up $account"
+    (( dots )) && title="Updating dotfiles for $account"
+    row
+    center "$title" "$bold$ink"
+    row
+    for i in "${!phases[@]}"; do
+        part=$((i+1))
+        if [[ $failed_steps == *" $part "* ]]; then symbol='!'; tone=$amber
+        elif (( part < step )); then symbol=$tick; tone=$green
+        elif (( part == step )); then symbol=$marker; tone=$amber$bold
+        else symbol=$dot; tone=$muted; fi
+        row "    $symbol  ${phases[i]}" "$tone"
+    done
+    row
+    center "$detail" "$ink"
+    row
+    label="$done_count of $size complete"
+    filled=$((done_count*(span-${#label}-3)/size))
+    a=${spaces:0:filled} b=${spaces:0:span-${#label}-3-filled}
+    row "${a// /$full}" "$amber" "${b// /$empty}  $label" "$muted"
+    [[ -z $failed_steps ]] || center 'See log for errors' "$amber"
+    helptext='L  View live log'
+    if [[ $page == auth ]]; then helptext='Enter sudo password only if prompted'; fi
+}
+
+draw_log() {
+    local entry
+    row 'Installation log' "$bold$ink" 'Latest output' "$muted"
+    row
+    # Limit the amount read and strip terminal control characters from
+    # remote messages and build output before painting them in the frame.
+    while IFS= read -r entry || [[ -n $entry ]]; do
+        row "$entry" "$ink"
+    done < <(tail -c 8192 "$output" | LC_ALL=C tr '\r' '\n' |
+        LC_ALL=C tr -cd '\n -~' | tail -n 13)
+    helptext='L  Return to progress'
+}
+
+draw_result() {
+    local i
+    row
+    if (( ${#failures[@]} )); then
+        center 'Finished with errors' "$amber$bold"
+    else
+        center "$tick  Installation complete" "$green$bold"
+    fi
+    row
+    pair 'Account' "$account"
+    if (( ! dots )); then pair 'Programs rebuilt' "$rebuilt"; fi
+    pair 'Failures' "${#failures[@]}"
+    row
+    if (( ${#failures[@]} )); then
+        for i in "${!failures[@]}"; do
+            (( i < 4 )) || break
+            row "  ! ${failures[i]}" "$amber"
+        done
+    elif [[ $mode == fresh ]]; then
+        center "Log in as $account" "$ink"
+        center 'Run startx if needed.' "$muted"
+    elif (( dots )); then
+        center 'Dotfiles updated.' "$ink"
+    else
+        center 'Open a new terminal to use new builds.' "$ink"
+    fi
+    row
+    center 'Reports and logs' "$muted"
+    center "$run/" "$ink"
+    helptext='L  View log     Enter  Close'
+}
+
+draw_prompt() {
+    row; row
+    center 'Input required' "$amber$bold"
+    row
+    center "$1" "$ink"
+    helptext='Follow the terminal prompt'
+}
+
+screen_loop() {
+    local LC_ALL=C.UTF-8 page banner=' INSTALLING ' resize=1 key rc
+    local state last= tick_no=0 finished=$1 elapsed
+    [[ -f $run/log-open ]] && view=log
+    if (( finished )); then banner=' SUMMARY '; fi
+    trap 'resize=1' WINCH
+    while (( finished )) || { [[ -f $run/display ]] && kill -0 "$$" 2>/dev/null; }; do
+        if (( ! finished )); then
+            if IFS='|' read -r step failed_steps detail 2>/dev/null < "$run/display"; then
+                elapsed=$((SECONDS-start_time))
+                printf -v banner ' %02d:%02d ' "$((elapsed/60))" "$((elapsed%60))"
+                state="$step|$failed_steps|$detail|$elapsed"
+            else
+                continue
+            fi
+        else
+            state=summary
+        fi
+        page=$view
+        if (( finished )) && [[ $view != log ]]; then page=result; fi
+        if (( resize )) || [[ $page:$state != "$last" ]] ||
+           [[ $page == log && $tick_no == 0 ]]; then
+            draw
+            last="$page:$state"
+        fi
+        tick_no=$(((tick_no+1)%4))
+        if IFS= read -rsn1 -t 0.2 key; then
+            case $key in
+                l|L)
+                    if [[ $view == log ]]; then view=progress; rm -f -- "$run/log-open"
+                    else view=log; : > "$run/log-open"; fi ;;
+                ''|q|Q) (( finished )) && break ;;
+            esac
+        else
+            rc=$?
+            (( rc == 1 )) && break
+        fi
+    done
+}
+
+start_monitor() {
+    (( tui )) || return 0
+    printf '\033[?25l' >/dev/tty
+    screen_loop 0 </dev/tty >/dev/tty &
+    monitor=$!
+}
+stop_monitor() {
+    [[ -n $monitor ]] || return 0
+    rm -f -- "$run/display"
+    wait "$monitor" || :
+    monitor=
+}
+
+status() {
+    detail=$1
+    (( tui )) || return 0
+    printf '%s|%s|%s\n' "$step" "$failed_steps" "$detail" > "$run/display" ||
+        die "Cannot update progress."
+}
+stage() {
+    (( ++step ))
+    log "Step $step: ${phases[step-1]}"
+    status "$1"
+    if [[ -z $monitor ]]; then start_monitor; fi
+}
+
+# Commands using /dev/tty must never compete with the log viewer for input.
+# Keep build output in the log even when sudo needs a password.
+prompt_task() {
+    local prompt_title=$1 kind=$2 rc
+    shift 2
+    if (( ! tui )); then "$@"; return; fi
+    stop_monitor
+    local LC_ALL=C.UTF-8 page=prompt banner=' INPUT ' resize=1 prompt_row=10
+    if [[ $kind == auth ]]; then
+        page=auth banner=' INSTALLING ' prompt_row=17
+        detail=$prompt_title
+    fi
+    draw </dev/tty >/dev/tty
+    if (( small )); then printf '\033[2J\033[H' >/dev/tty
+    else printf '\033[%d;%dH' "$((top+prompt_row))" "$((left+pad+1))" >/dev/tty; fi
+    printf '\033[?25h' >/dev/tty
+    if [[ $kind == terminal ]]; then "$@" </dev/tty >/dev/tty 2>&1
+    else "$@" </dev/tty; fi
+    rc=$?
+    status "$detail"
+    start_monitor
+    return "$rc"
+}
+
+
 main() {
-    local project missing=0
-    mode= account= server= dry=0 dots=0 run= work=
-    packages=() aur=() projects=() failures=() skipped=()
+    local project missing=0 tui=auto conflicts=replace
+    local invocation=$#
+    mode= account= server= dry=0 dots=0 run= work= output=
+    packages=() aur=() projects=() failures=() rebuilt=0
     while (( $# )); do
         case "$1" in
             --update|--fresh)
@@ -415,6 +1189,13 @@ main() {
                 if [[ $1 == --user ]]; then account=$2; else server=$2; fi
                 shift ;;
             --dotfiles-only) dots=1 ;;
+            --conflicts)
+                case ${2-} in
+                    keep|review|replace) conflicts=$2; shift ;;
+                    *) die "Use --conflicts keep, review or replace." ;;
+                esac ;;
+            --ui) tui=1 ;;
+            --plain) tui=0 ;;
             --dry-run) dry=1 ;;
             -h|--help) usage; return 0 ;;
             *) die "Unknown option $1. See --help." ;;
@@ -422,46 +1203,76 @@ main() {
         shift
     done
     [[ -z $server || $dots == 0 ]] || die "Display options cannot be used with --dotfiles-only."
-    plan
+    if [[ $tui == auto ]]; then
+        tui=0
+        if [[ -t 0 && -t 1 && -n ${TERM-} && $TERM != dumb ]] &&
+           (( ! dry || invocation == 1 )); then
+            tui=1
+        fi
+    fi
+    if (( tui )); then
+        [[ -t 0 && -t 1 && -n ${TERM-} && $TERM != dumb ]] || die "Open a terminal or use --plain."
+        if (( EUID != 0 && ! dry )); then
+            [[ -z $mode && -z $account && -z $server && $dots == 0 ]] || die "Use sudo for installation or add --dry-run."
+            dry=1
+        fi
+        wizard
+    else
+        plan
+    fi
     if (( dry )); then
         if (( ! dots )); then
-            local adjacent
-            adjacent=$(dirname -- "$0")/$manifest
-            if [[ -f $adjacent ]]; then
-                parse_packages "$adjacent" || die "Invalid local package list."
-                for project in "${packages[@]}" "${aur[@]}"; do
-                    installed "$project" || (( missing += 1 ))
-                done
-                printf 'Local CSV preview: %d missing package names, %d custom builds.\n' "$missing" "${#projects[@]}"
-            fi
-            echo "Live runs retrieve the published manifest. Local edits may differ."
+            load_packages
+            for project in "${packages[@]}" "${aur[@]}"; do
+                installed "$project" || (( missing += 1 ))
+            done
+            printf 'GitHub preview: %d missing package names, %d custom builds.\n' "$missing" "${#projects[@]}"
         fi
         echo 'Dry run complete. No files or packages changed.'
         return 0
     fi
-    (( EUID == 0 )) || die "Run as root, or add --dry-run for an offline preview."
+    (( EUID == 0 )) || die "Run as root, or add --dry-run for a preview."
     if (( ! dots )) && [[ $current != none && $current != "$server" ]]; then
+        if (( tui )); then printf '\033[2J\033[H\033[?25h'; fi
         ask "Switch $current to $server? Review any conflicts in the package manager." ||
             die "Display change cancelled."
     fi
-    ask "Proceed with this $mode for $account?" || die "Cancelled."
+    (( tui )) || ask "Proceed with this $mode for $account?" || die "Cancelled."
     cd /tmp || exit 1
     install -d -m 700 /var/log/spark || die "Cannot set up logging."
-    run=$(mktemp -d /var/log/spark/run.XXXXXXXX) || exit 1
+    run=$(mktemp -d /var/log/spark/run.XXXXXXXX) || die "Cannot create the log directory."
     report="$run/report.log"
     trap cleanup EXIT
-    trap 'exit 130' INT TERM HUP
+    trap 'exit 130' INT TERM HUP QUIT
+    if (( dots )); then phases=("${phases[@]:0:2}" "${phases[@]:4}"); fi
+    if (( tui )); then
+        output="$run/install.log"
+        : > "$output" || die "Cannot create installation log."
+        install_steps </dev/null >>"$output" 2>&1
+        local rc=$?
+        stop_monitor
+        screen_loop 1
+        rm -f -- "$run/log-open"
+        ui_close
+        return "$rc"
+    fi
+    install_steps
+}
+
+install_steps() {
+    local project index=0 start_time=$SECONDS
     log "Spark v2 $mode for $account on $distro"
+    stage "Checking tools and dependencies"
     if (( ! dots )); then
         if [[ $mode == fresh ]]; then
             if [[ $distro == artix ]]; then
                 require_pkg artix-keyring artix-archlinux-support
                 if ! grep -Fxq '[extra]' /etc/pacman.conf; then
-                    ask 'Enable the Arch extra repository for Artix?' || die "Repository setup cancelled."
+                    prompt_task "Artix repository setup" terminal ask 'Enable the Arch extra repository for Artix?' || die "Repository setup cancelled."
                     cp -p /etc/pacman.conf "$run/pacman.conf" || exit 1
                     printf '\n[extra]\nInclude = /etc/pacman.d/mirrorlist-arch\n' >> /etc/pacman.conf || exit 1
                     pacman-key --populate archlinux || die "Cannot populate Arch keyring."
-                    pacman -Syu || die "Full synchronization failed."
+                    prompt_task "Review full system upgrade" terminal pacman -Syu || die "Full synchronization failed."
                 fi
             else
                 require_pkg archlinux-keyring
@@ -469,14 +1280,8 @@ main() {
         fi
         require_pkg sudo curl ca-certificates git python base-devel zsh dbus \
             libx11 libxft libxinerama libxrender libxcb harfbuzz fontconfig freetype2 xorg-setxkbmap
-        curl -fsSL "https://raw.githubusercontent.com/jameswexler1/Spark/master/static/$manifest" \
-            -o "$run/packages.csv" || die "Could not download package list."
-        parse_packages "$run/packages.csv" || die "Malformed or unsupported package list."
-        # The published lists may lag the desktop configuration.
-        if ! installed python-pywal && [[ " ${packages[*]} " != *" python-pywal "* ]]; then
-            if pacman -Si python-pywal >/dev/null 2>&1; then packages+=(python-pywal)
-            else aur+=(python-pywal); fi
-        fi
+        status "Fetching $manifest from GitHub"
+        load_packages
         if [[ $distro == artix && $server == xlibre ]] && ! installed xlibre-xserver &&
            ! pacman -Si xlibre-xserver >/dev/null 2>&1; then
             die "XLibre unavailable. Configure a repository providing it or choose Xorg. Testing repositories were left unchanged."
@@ -487,31 +1292,45 @@ main() {
             command -v "$project" >/dev/null || die "Missing $project for --dotfiles-only."
         done
     fi
+    stage "Downloading sparkrice/main"
     work=$(as_user mktemp -d /tmp/spark-user.XXXXXXXX) || die "Cannot create user workspace."
     as_user git clone --depth 1 --branch main --single-branch \
         https://github.com/jameswexler1/sparkrice.git "$work/dotfiles" || die "Dotfiles clone failed."
     if (( ! dots )); then
+        stage "Checking installed packages"
         setup_packages
         if [[ $server == xorg ]]; then
             installed xorg-server || problem "Xorg server missing"
         else
             installed xlibre-xserver || problem "XLibre server missing"
         fi
-        as_user mkdir -p "$home/.local/src" || die "Cannot create source directory."
+        stage "Preparing builds"
+        exec {build_lock}>/var/log/spark/build.lock || die "Cannot open build lock."
+        flock -n "$build_lock" || die "Another Spark build is running."
         for project in "${projects[@]}"; do
+            (( ++index ))
+            status "Building ${project##*/}   $index of ${#projects[@]}"
             log "Checking $project"
             # Keep diagnostics without running the build in a pipeline subshell.
-            if ! build_project "$project" 2>"$run/${project##*/}.log"; then
-                problem "$project build or installation. See $run/${project##*/}.log"
+            if ! build_project "$project"; then
+                problem "${project##*/} build or installation"
             fi
         done
+        exec {build_lock}>&-
     fi
-    sync_home "$work/dotfiles" | tee -a "$report" || die "Dotfiles update stopped. Check the report for backup locations."
+    stage "Applying dotfiles ($conflicts)"
+    if [[ $conflicts == review ]]; then
+        prompt_task "Review dotfile changes" logged sync_files
+    else
+        sync_files
+    fi || die "Dotfiles update stopped. Check the report for backup locations."
     if [[ $mode == fresh ]]; then
         as_user mkdir -p "$home/.cache/zsh" "$home/.config/abook" "$home/.config/mpd/playlists" ||
             problem "User directories"
         fresh_profile
     fi
+    stage "Checking configuration"
+    if (( ! dots )); then status "Checking programs and configuration"; fi
     for project in .config/nvim/plugin/st-layout.lua .local/bin/change_lang .local/bin/remaps; do
         [[ -s $home/$project ]] || problem "Missing $project"
     done
@@ -520,8 +1339,7 @@ main() {
             as_user sh -c 'command -v "$1"' _ "$project" >/dev/null || problem "Missing command $project"
         done
     fi
-    log "Summary: ${#failures[@]} failure(s), ${#skipped[@]} skipped build(s)."
-    if (( ${#skipped[@]} )); then printf 'Skipped: %s\n' "${skipped[@]}"; fi
+    log "Summary: ${#failures[@]} failure(s), $rebuilt desktop program(s) rebuilt."
     if (( ${#failures[@]} )); then
         printf 'Failed: %s\n' "${failures[@]}" >&2
         return 1
