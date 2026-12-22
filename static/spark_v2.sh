@@ -19,7 +19,7 @@ Spark v2 — Arch and Artix desktop setup
 Run without options for the centered menu. Without root it opens in dry-run mode.
   --ui                Use the menu with command-line options.
   --plain             Use line prompts and plain output.
-  --fresh             Create a new account. Refuses existing users and homes.
+  --fresh             Set up Zsh on an existing account or create a new one.
   --update            Keep account, shell, system settings and browser profiles.
   --user NAME         Target account. Defaults to the invoking user for updates.
   --xserver CHOICE    keep (update default), xorg or xlibre. Switching needs consent.
@@ -33,7 +33,7 @@ AUR installs use --noconfirm. Review the selected groups before applying.
 Fresh Artix setup may ask to enable Arch extra. Spark never enables testing
 repositories automatically.
 Updates add missing files and automatically back up and replace local edits.
-Press L during installation to toggle the live log. Passwords may still be needed.
+Press L during installation to toggle the live log. Press R in the summary to retry packages.
 Replacements are backed up in ~/.local/state/spark/backups/ under the target user.
 Full runs replace the Git checkouts listed in the published manifest, including
 local edits, with their latest default branches. Only list repositories you
@@ -76,7 +76,7 @@ ask() {
     [[ $reply =~ ^([yY]|[yY][eE][sS])$ ]]
 }
 as_user() {
-    sudo -H -u "$account" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
+    sudo -n -H -u "$account" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
         -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME \
         HOME="$home" USER="$account" LOGNAME="$account" LC_ALL=C.UTF-8 "$@"
 }
@@ -128,11 +128,7 @@ load_packages() {
     if (( ! dry )); then
         printf '%s\n' "$csv" > "$run/packages.csv" || die "Cannot save the package list."
     fi
-    # The published lists may lag the desktop configuration.
-    if ! installed python-pywal && [[ " ${packages[*]} " != *" python-pywal "* ]]; then
-        if pacman -Si python-pywal >/dev/null 2>&1; then packages+=(python-pywal)
-        else aur+=(python-pywal); fi
-    fi
+    resolve_packages
     filter_packages
 }
 
@@ -154,9 +150,14 @@ plan() {
         read -r -p 'Target username: ' account </dev/tty || exit 1
     fi
     [[ $account =~ ^[a-z_][a-z0-9_-]*$ && $account != root ]] || die "Invalid username."
+    existing=0 login_shell=
     if entry=$(getent passwd "$account"); then
-        [[ $mode == update ]] || die "Account exists. Use --update."
-        IFS=: read -r _ _ uid _ _ home _ <<< "$entry"
+        existing=1
+        IFS=: read -r _ _ uid _ _ home login_shell <<< "$entry"
+        if [[ $mode == fresh ]]; then
+            [[ $uid -ge 1000 && $uid -lt 65534 && $login_shell != */nologin && $login_shell != */false ]] &&
+                grep -Fqx "$entry" /etc/passwd || die "Fresh requires a regular local login account."
+        fi
         [[ $uid != 0 && $home == /* && $home != / && -d $home && ! -L $home ]] ||
             die "Expected a regular account with its own home."
         [[ $(stat -c %u "$home") == "$uid" ]] || die "Home ownership mismatch."
@@ -197,8 +198,13 @@ plan() {
 show_plan() {
     printf 'Spark v2 | %s | %s | %s (%s)\n' "$mode" "$distro" "$account" "$home"
     if [[ $mode == fresh ]]; then
-        echo 'Create account with zsh, prompt for a password and configure sudo.'
+        if (( existing )); then
+            echo "Reuse $account. Keep home, password, groups and sudo policy. Set login shell to zsh."
+        else
+            echo 'Create account with zsh, prompt for a password and configure sudo.'
+        fi
     else
+        [[ $login_shell == */zsh ]] || echo "Warning: $login_shell will be preserved. Automatic desktop startup expects zsh."
         echo 'Keep password, shell, groups, sudo policy, machine ID and browser profiles.'
     fi
     if (( ! dots )); then
@@ -218,7 +224,7 @@ show_plan() {
     esac
 }
 
-new_user() {
+create_account() {
     local policy
     getent group wheel >/dev/null || groupadd wheel || die "Could not create wheel."
     useradd -m -d "$home" -G wheel -s /bin/zsh "$account" || die "Could not create account."
@@ -233,6 +239,10 @@ new_user() {
         unlink "$policy"
         die "Sudo validation failed. Removed the new rule."
     fi
+}
+
+fresh_setup() {
+    (( existing )) || create_account
     if [[ $distro == artix && ! -s /etc/machine-id && ! -s /var/lib/dbus/machine-id ]]; then
         dbus-uuidgen --ensure || problem "D-Bus machine ID"
     fi
@@ -249,49 +259,171 @@ TOUCH
     fi
 }
 
+# Accept the legacy names too, so older published manifests still work.
+available() { [[ -n ${repo_index[$1]-} ]]; }
+read_repositories() {
+    local index pkg
+    index=$(pacman -Slq) || die 'Cannot read package repositories.'
+    repo_index=()
+    while read -r pkg; do
+        [[ -z $pkg ]] || repo_index[$pkg]=1
+    done <<< "$index"
+}
+resolve_packages() {
+    local pkg kind
+    local -a repo_list=() aur_list=()
+    local -A seen=()
+    read_repositories
+    local -a requested=("${packages[@]}" python-pywal16)
+    for kind in requested aur; do
+        local -n entries=$kind
+        for pkg in "${entries[@]}"; do
+            case $pkg in
+                xlibre-xserver-bootstrap) continue ;;
+                python-pywal|python-pywal16)
+                    if installed python-pywal || installed python-pywal16 || command -v wal >/dev/null; then continue; fi
+                    pkg=python-pywal16 ;;
+                librewolf|librewolf-bin)
+                    if installed librewolf || installed librewolf-bin; then continue; fi
+                    if available librewolf; then pkg=librewolf; else pkg=librewolf-bin; fi ;;
+                pandoc|pandoc-cli)
+                    if installed pandoc || installed pandoc-cli; then continue; fi
+                    if available pandoc-cli; then pkg=pandoc-cli; else pkg=pandoc; fi ;;
+                ttf-font-awesome|otf-font-awesome)
+                    if available otf-font-awesome; then pkg=otf-font-awesome; else pkg=ttf-font-awesome; fi ;;
+            esac
+            [[ -z ${seen[$pkg]-} ]] || continue
+            seen[$pkg]=1
+            if available "$pkg"; then repo_list+=("$pkg")
+            elif [[ $kind == aur || $pkg == python-pywal16 || $pkg == librewolf-bin ]]; then aur_list+=("$pkg")
+            else repo_list+=("$pkg"); fi
+        done
+    done
+    packages=("${repo_list[@]}")
+    aur=("${aur_list[@]}")
+    if (( ${#aur[@]} )) && ! installed yay && ! installed yay-bin && [[ -z ${seen[yay]-} ]]; then
+        aur+=(yay)
+    fi
+}
+
+package_problem() {
+    failed_packages[$2]=$1
+    reasons[$2]=$3
+    failed_steps+=" $step "
+    log "PACKAGE  $2  $3"
+}
+
+# Read package metadata as data. Never source a PKGBUILD or run makepkg as root.
+aur_info() {
+    curl -qfsSL --retry 2 --max-time 30 --get --data-urlencode "arg[]=$1" \
+        https://aur.archlinux.org/rpc/v5/info |
+    python3 -I -c '
+import json, sys
+results = json.load(sys.stdin)["results"]
+if not results:
+    print("Unavailable from AUR:", sys.argv[1], file=sys.stderr)
+    sys.exit(44)
+p, = results
+assert p["Name"] == sys.argv[1]
+print(p["PackageBase"])
+for field in ("MakeDepends", "CheckDepends", "Depends"):
+    for dep in p.get(field, []):
+        print(dep)
+' "$1"
+}
+
+aur_build() {
+    local pkg=$1 chain=$2 info base dep name dir file archive
+    local -a fields=() flags=(--needed --noconfirm)
+    [[ $chain != *" $pkg "* ]] || { echo "Dependency cycle: $chain $pkg"; return 1; }
+    [[ -z $chain ]] || flags+=(--asdeps)
+    status "$aur_progress $pkg (dependencies)"
+    log "Resolving AUR $pkg${chain:+ via $chain}"
+    aur_error='AUR metadata'
+    info=$(aur_info "$pkg") || {
+        if (( $? == 44 )); then aur_error='unavailable from AUR'; fi
+        return 1
+    }
+    mapfile -t fields <<< "$info"
+    base=${fields[0]}
+    [[ $base =~ ^[a-z0-9][a-z0-9+_.@-]*$ ]] || return 1
+    for dep in "${fields[@]:1}"; do
+        pacman -T -- "$dep" >/dev/null && continue
+        name=${dep%%[<=>]*}
+        aur_error='invalid dependency'
+        [[ $name =~ ^[a-z0-9][a-z0-9+_.@-]*$ ]] || return 1
+        aur_error="dependency $name"
+        if pacman -Sp --noconfirm -- "$dep" >/dev/null 2>&1; then
+            pacman -S --asdeps --needed --noconfirm -- "$dep" || return 1
+        else
+            if ! aur_build "$name" "$chain $pkg "; then
+                log "Dependency $name failed for $pkg ($aur_error)"
+                aur_error="dependency $name"
+                return 1
+            fi
+        fi
+        pacman -T -- "$dep" >/dev/null || { aur_error="unsatisfied $name"; return 1; }
+    done
+    status "$aur_progress $pkg (build)"
+    aur_error='AUR download'
+    dir=$(as_user mktemp -d "$work/aur.XXXXXXXX") || return 1
+    as_user setsid -w env GIT_TERMINAL_PROMPT=0 git clone --depth 1 \
+        "https://aur.archlinux.org/$base.git" "$dir" </dev/null || return 1
+    aur_error='makepkg failed'
+    as_user setsid -w env GIT_TERMINAL_PROMPT=0 PKGDEST="$dir" bash -c \
+        'cd "$1" && exec makepkg --noconfirm --cleanbuild' _ "$dir" </dev/null || return 1
+    # Stage a private snapshot. Only install the requested output of a split build.
+    aur_error='no matching archive'
+    archive="$run/package.pkg.tar"
+    while IFS= read -r -d '' file; do
+        as_user cat -- "$file" > "$archive" || continue
+        [[ $(pacman -Qqp -- "$archive") == "$pkg" ]] || continue
+        status "$aur_progress $pkg (install)"
+        aur_error='pacman install'
+        pacman -U "${flags[@]}" -- "$archive" && installed "$pkg" || return 1
+        rm -f -- "$archive"
+        return 0
+    done < <(as_user find "$dir" -maxdepth 1 -type f -name '*.pkg.tar*' ! -name '*.sig' -print0)
+    return 1
+}
+
 setup_packages() {
-    local pkg need_yay=0
-    local -a missing=()
+    local pkg i=0 aur_progress aur_error
+    local -a missing=() builds=() install_cmd=(pacman -S --needed --noconfirm)
     for pkg in "${packages[@]}"; do
         installed "$pkg" && continue
-        if pacman -Si -- "$pkg" >/dev/null 2>&1; then
-            missing+=("$pkg")
-        else
-            problem "Package unavailable in configured repositories: $pkg"
-        fi
+        if available "$pkg"; then missing+=("$pkg")
+        else package_problem repo "$pkg" 'unavailable'; fi
     done
     if (( ${#missing[@]} )); then
         log "Installing missing packages: ${missing[*]}"
         status "Installing ${#missing[@]} repository packages"
-        local -a install_cmd=(pacman -S --needed --noconfirm)
         if [[ $current != none && $current != "$server" ]]; then
             install_cmd=(prompt_task 'Review display server change' terminal pacman -S --needed)
         fi
         if ! "${install_cmd[@]}" -- "${missing[@]}"; then
             for pkg in "${missing[@]}"; do
-                installed "$pkg" || problem "$pkg"
+                installed "$pkg" || package_problem repo "$pkg" 'transaction failed'
             done
-            die "Repository package transaction failed or was cancelled. See the report."
+            [[ $current == none || $current == "$server" ]] || die 'Display server change failed or cancelled.'
         fi
     fi
     for pkg in "${aur[@]}"; do
-        installed "$pkg" || need_yay=1
+        installed "$pkg" || builds+=("$pkg")
     done
-    (( need_yay )) || return 0
-    if ! as_user sh -c 'command -v yay' >/dev/null; then
-        log "Building yay as $account. Package installation may prompt for this user's sudo password."
-        if ! as_user git clone --depth 1 https://aur.archlinux.org/yay.git "$work/yay" ||
-           ! prompt_task "Building yay" auth as_user bash -c 'cd "$1" && makepkg -si --needed --noconfirm' _ "$work/yay"; then
-            problem "yay bootstrap failed. AUR packages were skipped."
-            return 0
-        fi
-    fi
-    for pkg in "${aur[@]}"; do
+    for pkg in "${builds[@]}"; do
+        (( ++i ))
         installed "$pkg" && continue
-        log "Installing AUR package $pkg"
-        prompt_task "Installing $pkg from AUR" auth as_user yay -S --needed --noconfirm -- "$pkg" || problem "AUR $pkg"
+        aur_progress="AUR $i/${#builds[@]}"
+        if [[ $pkg == librewolf-extension-* && ( -n ${failed_packages[librewolf]-} || -n ${failed_packages[librewolf-bin]-} ) ]]; then
+            package_problem aur "$pkg" 'needs LibreWolf'
+            continue
+        fi
+        aur_build "$pkg" '' || package_problem aur "$pkg" "$aur_error"
     done
+    rm -f -- "$run/package.pkg.tar"
 }
+
 
 # Run in the target account. Stage on the destination filesystem so that
 # replacing the checkout preserves the entire old tree, including .git.
@@ -576,6 +708,8 @@ for root, dirs, names in os.walk(src):
     for name in sorted(names):
         a = base / name
         rel = a.relative_to(src)
+        if str(rel) in {'.local/share/bg', '.local/share/thiemeyer_road_to_samarkand.jpg'}:
+            continue
         if rel.parts[0] not in {'.config','.local','.xprofile','.zprofile','.gtkrc-2.0'}:
             continue
         if '.git' in rel.parts or name == '.gitmodules':
@@ -622,7 +756,7 @@ print(f'Dotfiles: {added} added, {changed} replaced, {kept} kept or skipped, {sa
 PY
 }
 
-fresh_profile() {
+init_browser() {
     local profile="$home/.librewolf/spark.default"
     if [[ ! -e $home/.librewolf && ! -L $home/.librewolf && -f $home/.config/firefox/larbs.js ]] &&
         command -v librewolf >/dev/null; then
@@ -630,8 +764,12 @@ fresh_profile() {
         as_user curl -fsSL https://raw.githubusercontent.com/arkenfox/user.js/master/user.js -o "$profile/arkenfox.js" &&
         as_user ln -s "$home/.config/firefox/larbs.js" "$profile/user-overrides.js" &&
         as_user sh -c 'cd "$1" && cat arkenfox.js user-overrides.js > user.js' _ "$profile" ||
-            problem "LibreWolf profile initialization"
+            warnings+=("LibreWolf profile initialization")
     fi
+}
+
+fresh_profile() {
+    init_browser
     if [[ ! -e $home/.config/nvim/autoload/plug.vim ]]; then
         as_user mkdir -p "$home/.config/nvim/autoload" &&
         as_user curl -fsSL https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim \
@@ -639,13 +777,13 @@ fresh_profile() {
         as_user mv "$work/plug.vim" "$home/.config/nvim/autoload/plug.vim" &&
         as_user nvim --headless -u NONE -c 'source ~/.config/nvim/autoload/plug.vim' \
             -c 'source ~/.config/nvim/init.vim' -c 'PlugInstall --sync' -c 'qa!' ||
-            problem "Neovim plugin installation"
+            warnings+=("Neovim plugin installation")
     fi
     if [[ ! -e $home/.config/newsboat/urls ]]; then
         as_user sh -c 'mkdir -p "$HOME/.config/newsboat" && printf "%s\n" \
             https://archlinux.org/feeds/news/ https://artixlinux.org/feed.php \
             https://github.com/jameswexler1/sparkrice/commits/main.atom > "$HOME/.config/newsboat/urls"' ||
-            problem "Newsboat feeds"
+            warnings+=("Newsboat feeds")
     fi
 }
 
@@ -770,7 +908,7 @@ heading() { row; row "$1" "$bold$ink"; row "$2" "$muted"; row; }
 pair() { row "  $1" "$muted" "$2  " "$ink"; }
 
 modes=('Update existing installation' 'Fresh installation' 'Synchronize dotfiles' 'System diagnostics' 'Exit')
-notes=('Update packages, builds and dotfiles.' 'Set up a new local account.' 'Update configuration files only.' 'Check installed desktop commands.' 'Return to your terminal.')
+notes=('Update packages, builds and dotfiles.' 'Set up a new or existing account.' 'Update configuration files only.' 'Check installed desktop commands.' 'Return to your terminal.')
 groups=('Desktop, shell and tools' 'Music and video' 'Mail, feeds and calendar' 'Documents and LaTeX' 'Printing, scanning and OCR')
 selected=(1 1 1 1 1)
 servers=(xorg xlibre)
@@ -819,7 +957,7 @@ draw_account() {
     if [[ $mode == update ]]; then
         row 'Enter an existing non-root account.' "$muted"
     else
-        row 'Choose a new account name.' "$muted"
+        row 'Enter a new or existing username.' "$muted"
     fi
     helptext='Type name   Enter Next   Esc Back'
 }
@@ -852,7 +990,14 @@ draw_review() {
     count=2
     heading 'Review your choices' "${modes[operation]}"
     pair 'Account' "$account"
-    pair 'System' "$distro"
+    if [[ $mode == fresh ]]; then
+        if (( existing )); then pair 'Reuse user, keep password' 'Set zsh'
+        else pair 'New account' 'zsh + sudo'; fi
+    elif [[ $login_shell != */zsh ]]; then
+        row 'Keep shell (auto-start expects zsh)' "$amber"
+    else
+        pair 'System' "$distro"
+    fi
     if (( ! dots )); then
         pair 'Display server' "$current -> $server"
         row 'Automatic package and AUR installs' "$muted"
@@ -903,7 +1048,7 @@ draw() {
         review) draw_review ;;
         diagnostics) draw_diagnostics ;;
         account) draw_account ;;
-        progress|auth) draw_progress ;;
+        progress) draw_progress ;;
         log) draw_log ;;
         result) draw_result ;;
         prompt) draw_prompt "$prompt_title" ;;
@@ -1091,7 +1236,6 @@ draw_progress() {
     row "${a// /$full}" "$amber" "${b// /$empty}  $label" "$muted"
     [[ -z $failed_steps ]] || center 'See log for errors' "$amber"
     helptext='L  View live log'
-    if [[ $page == auth ]]; then helptext='Enter sudo password only if prompted'; fi
 }
 
 draw_log() {
@@ -1109,34 +1253,26 @@ draw_log() {
 
 draw_result() {
     local i
-    row
-    if (( ${#failures[@]} )); then
-        center 'Finished with errors' "$amber$bold"
-    else
-        center "$tick  Installation complete" "$green$bold"
+    if (( ${#errors[@]} )); then center 'Desktop needs attention' "$amber$bold"
+    elif (( ${#notices[@]} )); then center 'Completed with warnings' "$amber$bold"
+    else center "$tick  Installation complete" "$green$bold"; fi
+    if (( ! dots )); then
+        pair 'New packages (incl. deps)' "$new_count"
+        pair 'Desktop programs rebuilt' "$rebuilt"
     fi
-    row
-    pair 'Account' "$account"
-    if (( ! dots )); then pair 'Programs rebuilt' "$rebuilt"; fi
-    pair 'Failures' "${#failures[@]}"
-    row
-    if (( ${#failures[@]} )); then
-        for i in "${!failures[@]}"; do
-            (( i < 4 )) || break
-            row "  ! ${failures[i]}" "$amber"
-        done
-    elif [[ $mode == fresh ]]; then
-        center "Log in as $account" "$ink"
-        center 'Run startx if needed.' "$muted"
-    elif (( dots )); then
-        center 'Dotfiles updated.' "$ink"
-    else
-        center 'Open a new terminal to use new builds.' "$ink"
-    fi
-    row
-    center 'Reports and logs' "$muted"
-    center "$run/" "$ink"
-    helptext='L  View log     Enter  Close'
+    pair 'Dotfiles' "$dot_counts"
+    pair 'Critical' "${#errors[@]}"
+    pair 'Warnings' "${#notices[@]}"
+    divider
+    for ((i=offset; i<offset+5 && i<${#issues[@]}; ++i)); do
+        if (( i < ${#errors[@]} )); then row "! ${issues[i]}" "$bold$amber"
+        else row "- ${issues[i]}" "$amber"; fi
+    done
+    center "$guidance" "$ink"
+    center "$run/" "$muted"
+    helptext='L Log  Enter Close'
+    (( ${#failed_packages[@]} )) && helptext="R Retry  $helptext"
+    (( ${#issues[@]} > 5 )) && helptext="j/k More  $helptext"
 }
 
 draw_prompt() {
@@ -1163,7 +1299,7 @@ screen_loop() {
                 continue
             fi
         else
-            state=summary
+            state="summary:$offset"
         fi
         page=$view
         if (( finished )) && [[ $view != log ]]; then page=result; fi
@@ -1178,6 +1314,13 @@ screen_loop() {
                 l|L)
                     if [[ $view == log ]]; then view=progress; rm -f -- "$run/log-open"
                     else view=log; : > "$run/log-open"; fi ;;
+                r|R)
+                    if (( finished && ${#failed_packages[@]} )) && [[ $view != log ]]; then
+                        retry_requested=1
+                        break
+                    fi ;;
+                j|J) (( finished && offset+5 < ${#issues[@]} )) && (( ++offset )) ;;
+                k|K) (( finished && offset )) && (( --offset )) ;;
                 ''|q|Q) (( finished )) && break ;;
             esac
         else
@@ -1203,7 +1346,7 @@ stop_monitor() {
 status() {
     detail=$1
     (( tui )) || return 0
-    printf '%s|%s|%s\n' "$step" "$failed_steps" "$detail" > "$run/display" ||
+    printf '%s|%s|%s\n' "$step" "$failed_steps" "$detail" > "$run/display.tmp" && mv -f "$run/display.tmp" "$run/display" ||
         die "Cannot update progress."
 }
 stage() {
@@ -1214,17 +1357,12 @@ stage() {
 }
 
 # Commands using /dev/tty must never compete with the log viewer for input.
-# Keep build output in the log even when sudo needs a password.
 prompt_task() {
     local prompt_title=$1 kind=$2 rc
     shift 2
     if (( ! tui )); then "$@"; return; fi
     stop_monitor
     local LC_ALL=C.UTF-8 page=prompt banner=' INPUT ' resize=1 prompt_row=10
-    if [[ $kind == auth ]]; then
-        page=auth banner=' INSTALLING ' prompt_row=17
-        detail=$prompt_title
-    fi
     draw </dev/tty >/dev/tty
     if (( small )); then printf '\033[2J\033[H' >/dev/tty
     else printf '\033[%d;%dH' "$((top+prompt_row))" "$((left+pad+1))" >/dev/tty; fi
@@ -1239,6 +1377,9 @@ prompt_task() {
 
 
 main() {
+    local -A repo_index=() published=() failed_packages=() reasons=()
+    local -a warnings=() issues=() notices=() errors=()
+    local new_count=0 guidance= dot_counts= retry_requested=0 offset=0 start_time=0
     local project missing=0 tui=auto conflicts=replace
     local invocation=$#
     mode= account= server= dry=0 dots=0 run= work= output=
@@ -1315,9 +1456,17 @@ main() {
         : > "$output" || die "Cannot create installation log."
         install_steps </dev/null >>"$output" 2>&1
         local rc=$?
-        stop_monitor
-        screen_loop 1
-        rm -f -- "$run/log-open"
+        while :; do
+            stop_monitor
+            retry_requested=0 offset=0 view=progress
+            rm -f -- "$run/log-open"
+            screen_loop 1
+            rm -f -- "$run/log-open"
+            (( retry_requested )) || break
+            view=progress
+            retry_packages </dev/null >>"$output" 2>&1
+            rc=$?
+        done
         ui_close
         return "$rc"
     fi
@@ -1327,10 +1476,13 @@ main() {
 install_steps() {
     # Never resolve installer commands through the directory being populated.
     local PATH=/usr/bin:/bin:/usr/sbin:/sbin
-    local project index=0 start_time=$SECONDS
-    local -A published=()
+    local project index=0
+    start_time=$SECONDS
     log "Spark v2 $mode for $account on $distro"
     stage "Checking tools and dependencies"
+    if (( ! dots )); then
+        pacman -Qq | sort -u > "$run/before" || die 'Cannot read installed packages.'
+    fi
     if (( ! dots )); then
         if [[ $mode == fresh ]]; then
             if [[ $distro == artix ]]; then
@@ -1346,7 +1498,7 @@ install_steps() {
                 require_pkg archlinux-keyring
             fi
         fi
-        require_pkg sudo curl ca-certificates git python base-devel zsh dbus \
+        require_pkg sudo curl ca-certificates git python base-devel zsh dbus openssh file \
             libx11 libxft libxinerama libxrender libxcb harfbuzz fontconfig freetype2 xorg-setxkbmap
         status "Fetching $manifest from GitHub"
         load_packages
@@ -1354,7 +1506,7 @@ install_steps() {
            ! pacman -Si xlibre-xserver >/dev/null 2>&1; then
             die "XLibre unavailable. Configure a repository providing it or choose Xorg. Testing repositories were left unchanged."
         fi
-        if [[ $mode == fresh ]]; then new_user; fi
+        if [[ $mode == fresh ]]; then fresh_setup; fi
     else
         for project in sudo git python3; do
             command -v "$project" >/dev/null || die "Missing $project for --dotfiles-only."
@@ -1367,11 +1519,6 @@ install_steps() {
     if (( ! dots )); then
         stage "Checking installed packages"
         setup_packages
-        if [[ $server == xorg ]]; then
-            installed xorg-server || problem "Xorg server missing"
-        else
-            installed xlibre-xserver || problem "XLibre server missing"
-        fi
         stage "Preparing builds"
         exec {build_lock}>/var/log/spark/build.lock || die "Cannot open build lock."
         flock -n "$build_lock" || die "Another Spark build is running."
@@ -1395,35 +1542,100 @@ install_steps() {
     if [[ $mode == fresh ]]; then
         as_user mkdir -p "$home/.cache/zsh" "$home/.config/abook" "$home/.config/mpd/playlists" ||
             problem "User directories"
+        if (( existing )) && [[ $login_shell != */zsh ]]; then
+            as_user test -s "$home/.zprofile" && usermod -s /bin/zsh "$account" ||
+                problem "Could not enable Zsh login"
+        fi
         fresh_profile
     fi
     stage "Checking configuration"
-    if (( ! dots )); then status "Checking programs and configuration"; fi
-    for project in .config/nvim/plugin/st-layout.lua .local/bin/change_lang .local/bin/remaps; do
-        [[ -s $home/$project ]] || problem "Missing $project"
+    dot_counts=$(awk '/^Dotfiles: / {print $2 " added, " $4 " replaced"}' "$report" | tail -1)
+    check_desktop
+}
+
+check_desktop() {
+    local item shell server_pkg=xorg-server
+    local -a critical=() optional=()
+    shell=$(getent passwd "$account" | cut -d: -f7)
+    if [[ $shell != */zsh ]]; then
+        if [[ $mode == fresh ]]; then critical+=("Zsh login shell missing")
+        else optional+=("Shell kept. Use zsh for auto-start"); fi
+    fi
+    for item in .zprofile .config/x11/xinitrc .config/x11/xprofile .config/zsh/.zshrc; do
+        as_user test -r "$home/$item" && as_user test -s "$home/$item" ||
+            critical+=("$item unreadable")
     done
+    as_user test -x "$home/.config/x11/xinitrc" || critical+=("xinitrc is not executable")
+    as_user grep -q 'startx' "$home/.zprofile" || optional+=("Check startx in .zprofile")
+    as_user grep -q 'setbg' "$home/.config/x11/xprofile" || optional+=("Check setbg in xprofile")
+    for item in change_lang remaps setbg; do
+        as_user test -x "$home/.local/bin/$item" || optional+=("$item missing or not executable")
+    done
+    as_user test -s "$home/.config/nvim/plugin/st-layout.lua" || optional+=("Neovim layout plugin missing")
+    if ! as_user sh -c '
+        for f in "$HOME/.local/share/bg" "$HOME/.local/share/wallpapers/spark.jpg"; do
+            [ -f "$f" ] && [ -r "$f" ] || continue
+            case $(file -Lb --mime-type "$f") in image/*) exit 0;; esac
+        done
+        exit 1'; then optional+=("No usable wallpaper"); fi
     if (( ! dots )); then
-        for project in "${!published[@]}"; do
-            if [[ $project == bin/* && ! -x /usr/local/$project ]]; then
-                problem "Missing executable /usr/local/$project"
+        [[ $server == xlibre ]] && server_pkg=xlibre-xserver
+        installed "$server_pkg" || critical+=("$server_pkg missing")
+        for item in "${!published[@]}"; do
+            if [[ $item == bin/* && ! -x /usr/local/$item ]]; then
+                critical+=("/usr/local/$item missing")
             fi
         done
-        for project in nvim setxkbmap; do
-            as_user sh -c 'command -v "$1"' _ "$project" >/dev/null || problem "Missing command $project"
+        for item in startx dbus-launch ssh-agent dwm st dwmblocks dmenu browserpick nvim setxkbmap librewolf xwallpaper; do
+            as_user env PATH="/usr/local/bin:/usr/bin:/bin:$home/.local/bin" sh -c 'command -v "$1"' _ "$item" >/dev/null && continue
+            case $item in
+                startx|dbus-launch|ssh-agent|dwm|st) critical+=("$item missing") ;;
+                *) optional+=("$item missing") ;;
+            esac
         done
     fi
-    log "Summary: ${#failures[@]} failure(s), $rebuilt desktop program(s) rebuilt."
-    if (( ${#failures[@]} )); then
-        printf 'Failed: %s\n' "${failures[@]}" >&2
-        return 1
+    errors=("${failures[@]}" "${critical[@]}")
+    notices=("${warnings[@]}")
+    for item in "${!failed_packages[@]}"; do
+        notices+=("$item - ${reasons[$item]}")
+    done
+    notices+=("${optional[@]}")
+    issues=("${errors[@]}" "${notices[@]}")
+    for item in "${errors[@]}"; do log "CRITICAL  $item"; done
+    for item in "${notices[@]}"; do log "WARNING  $item"; done
+    if (( ! dots )); then
+        new_count=$(comm -13 "$run/before" <(pacman -Qq | sort -u) | wc -l)
+        log "$new_count new packages including dependencies. $rebuilt desktop programs rebuilt."
     fi
-    if (( dots )); then
-        log 'Dotfiles update complete.'
-    elif [[ $mode == fresh ]]; then
-        log "Log in as $account and run startx if the desktop does not start automatically."
-    else
-        log 'Finished. Open a new terminal to use rebuilt programs.'
-    fi
+    log "Summary: ${#errors[@]} critical, ${#notices[@]} warnings."
+    if (( ${#errors[@]} )); then guidance='Check critical errors before login.'
+    elif [[ $shell != */zsh ]]; then guidance='Use chsh -s /bin/zsh for auto-start.'
+    elif [[ $mode == fresh ]]; then guidance="Log in as $account on tty1."
+    elif (( dots )); then guidance='Dotfiles updated.'
+    else guidance='Open a new terminal for new builds.'; fi
+    log "$guidance"
+    (( ${#errors[@]} == 0 ))
 }
+
+retry_packages() {
+    local PATH=/usr/bin:/bin:/usr/sbin:/sbin pkg
+    local -a packages=() aur=() phases=('Retrying packages' 'Checking installation')
+    read_repositories
+    for pkg in "${!failed_packages[@]}"; do
+        if [[ $pkg == librewolf-bin ]] && available librewolf; then packages+=(librewolf)
+        elif [[ $pkg == librewolf-bin ]]; then aur=("$pkg" "${aur[@]}")
+        elif [[ ${failed_packages[$pkg]} == repo ]]; then packages+=("$pkg")
+        else aur+=("$pkg"); fi
+    done
+    failed_packages=() reasons=() failed_steps= step=0
+    stage 'Retrying failed packages'
+    setup_packages
+    if [[ $mode == fresh && " ${packages[*]} ${aur[*]} " == *' librewolf'* ]]; then
+        init_browser
+    fi
+    stage 'Rechecking desktop'
+    check_desktop
+}
+
 
 main "$@"
