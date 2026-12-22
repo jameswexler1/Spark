@@ -35,10 +35,12 @@ repositories automatically.
 Updates add missing files and automatically back up and replace local edits.
 Press L during installation to toggle the live log. Passwords may still be needed.
 Replacements are backed up in ~/.local/state/spark/backups/ under the target user.
-Full runs replace local st, dwm, dmenu and dwmblocks checkouts, including local
-edits, with the latest GitHub default branches. Each successful replacement
-retains one previous checkout in ~/.local/src/.spark-previous/PROJECT/source
-and the previous /usr/local files in /var/lib/spark/previous/PROJECT/.
+Full runs replace the Git checkouts listed in the published manifest, including
+local edits, with their latest default branches. Only list repositories you
+trust. Their Makefiles run as the target user and their executables install
+system-wide. Each successful replacement retains one previous checkout in
+~/.local/src/.spark-previous/PROJECT/source and the previous /usr/local files
+in /var/lib/spark/previous/PROJECT/.
 The next successful replacement discards the older backup.
 No unattended system upgrades, forced package removals or forced Git resets.
 HELP
@@ -84,17 +86,26 @@ require_pkg() {
 }
 # The first two fields never contain commas. Descriptions can contain commas.
 parse_packages() {
-    local tag item description
+    local tag item description name
+    local -A seen=()
     while IFS=, read -r tag item description || [[ -n $tag$item ]]; do
         [[ $tag == \#* || -z $tag$item ]] && continue
         [[ -n $description ]] || return 1
         case "$tag" in
             G)
-                # The older Artix list still names the upstream st fork.
-                [[ $item != https://github.com/lukesmithxyz/st.git ]] ||
-                    item=https://github.com/jameswexler1/st.git
-                [[ $item =~ ^https://github\.com/jameswexler1/(st|dwm|dwmblocks|dmenu)\.git$ ]] || return 1
-                projects+=("$item")
+                # GitHub HTTPS only. Names also key the checkout and rolling backup.
+                item=${item%.git}
+                if [[ ! $item =~ ^https://github\.com/[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
+                    printf 'Invalid GitHub URL: %q\n' "$item" >&2
+                    return 1
+                fi
+                name=${item##*/}
+                if [[ -n ${seen[${name,,}]-} ]]; then
+                    echo "Duplicate checkout name: $name" >&2
+                    return 1
+                fi
+                seen[${name,,}]=1
+                projects+=("$item.git")
                 ;;
             A|'')
                 [[ $item =~ ^[a-z0-9][a-z0-9+_.@-]*$ ]] || return 1
@@ -103,9 +114,7 @@ parse_packages() {
             *) return 1 ;;
         esac
     done
-    # Always build all four forks exactly once, even with an older manifest.
-    (( ${#projects[@]} && ${#packages[@]} )) || return 1
-    projects=(https://github.com/jameswexler1/{dwmblocks,dmenu,st,dwm}.git)
+    (( ${#packages[@]} ))
 }
 
 # Both paths validate the same response. Only live runs retain a copy.
@@ -198,7 +207,7 @@ show_plan() {
         for index in "${!groups[@]}"; do
             (( selected[index] )) || printf 'Excluded from package requests: %s\n' "${groups[index]}"
         done
-        echo 'Install missing packages and rebuild st, dwm, dmenu and dwmblocks from GitHub.'
+        echo 'Install missing packages and rebuild the GitHub projects listed in the manifest.'
         echo 'Replace local source trees including edits. Keep one previous version per project.'
         echo 'Backups: ~/.local/src/.spark-previous/ and /var/lib/spark/previous/'
     fi
@@ -352,25 +361,85 @@ with tempfile.TemporaryDirectory(dir=store, ignore_cleanup_errors=True) as tmp:
 PY
 }
 
+# Inspect the whole stage as the target user. A NUL-delimited list keeps
+# unusual filenames from turning into extra entries in the root process.
+inventory_build() {
+    local project=$1 staging=$2 record file has_bin=0
+    local -n result=$3
+    local inventory="$run/$project.files"
+    result=()
+    as_user /usr/bin/find -P "$staging" ! -type d -printf '%y:%n:%P\0' > "$inventory" || return 1
+    while IFS= read -r -d '' record; do
+        # Reject links (including hard links), devices, FIFOs and anything
+        # outside the install prefix. st's tic output is published as the user.
+        case $record in
+            f:1:terminfo/*)
+                [[ $project == st ]] || return 1
+                continue ;;
+            f:1:usr/local/*) file=${record#f:1:usr/local/} ;;
+            *) printf 'Unsupported staged entry: %q\n' "$record" >&2; return 1 ;;
+        esac
+        if [[ ! $file =~ ^(bin|share)/[[:alnum:]_+@.-]+(/[[:alnum:]_+@.-]+)*$ ||
+              /$file/ == */./* || /$file/ == */../* ]]; then
+            printf 'Invalid install path: %q\n' "$file" >&2
+            return 1
+        fi
+        if [[ $file == bin/* ]]; then
+            [[ $file != bin/*/* && -x $staging/usr/local/$file ]] || return 1
+            has_bin=1
+        fi
+        if [[ -n ${published[$file]-} ]]; then
+            printf '%s already supplied by %s\n' "$file" "${published[$file]}" >&2
+            return 1
+        fi
+        result+=("$file")
+    done < "$inventory"
+    (( has_bin )) || { echo "No executable staged in /usr/local/bin for $project" >&2; return 1; }
+}
+
+# Only allow the conventional Arch share/man -> ../man alias. Do not follow
+# links to other destinations, even when replacing a previously installed file.
+safe_destination() {
+    local file=$1 parent expected actual mode
+    parent=/usr/local/${file%/*}
+    expected=$parent
+    if [[ $file == share/man/* && -L /usr/local/share/man ]]; then
+        expected=/usr/local/man${parent#/usr/local/share/man}
+    fi
+    actual=$(realpath -m -- "$parent") || return 1
+    [[ $actual == "$expected" && ! -L /usr/local/$file ]] || return 1
+    while [[ $actual != / ]]; do
+        if [[ -e $actual ]]; then
+            [[ -d $actual && -O $actual ]] || return 1
+            mode=$(stat -c %a -- "$actual") || return 1
+            (( (8#$mode & 0022) == 0 )) || return 1
+        fi
+        [[ $actual == /usr/local ]] && break
+        actual=${actual%/*}
+    done
+}
+
 prepare_build_backup() {
     local pending=$1 staging=$2 file
     shift 2
     mkdir "$pending/files" "$pending/new" || return 1
     for file in "$@"; do
+        safe_destination "$file" || { echo "Unsafe destination: /usr/local/$file" >&2; return 1; }
         [[ -s $staging/usr/local/$file && -f $staging/usr/local/$file &&
            ! -L $staging/usr/local/$file ]] || return 1
-        as_user cat "$staging/usr/local/$file" > "$pending/new/${file##*/}" || return 1
-        [[ -s $pending/new/${file##*/} ]] || return 1
-        if [[ -e /usr/local/$file || -L /usr/local/$file ]]; then
-            [[ -f /usr/local/$file || -L /usr/local/$file ]] || return 1
+        mkdir -p "$pending/new/${file%/*}" || return 1
+        as_user /usr/bin/cat "$staging/usr/local/$file" > "$pending/new/$file" || return 1
+        [[ -s $pending/new/$file ]] || return 1
+        if [[ -e /usr/local/$file ]]; then
+            [[ -f /usr/local/$file ]] || return 1
             mkdir -p "$pending/files/${file%/*}" &&
                 cp -a -- "/usr/local/$file" "$pending/files/$file" || return 1
         fi
     done
 }
 
-# Root only handles a fixed list of installed files. Read the build outputs
-# as the target account, then replace each file by rename.
+# The validated files are copied as the target user into root-owned staging
+# before publication. Keep the directory structure even for equal basenames.
 publish_build() {
     local project=$1 clone=$2 staging=$3
     shift 3
@@ -393,7 +462,7 @@ publish_build() {
         [[ $file != bin/* ]] || perm=755
         mkdir -p "/usr/local/${file%/*}" || break
         temp=$(mktemp "/usr/local/${file%/*}/.spark.XXXXXXXX") || break
-        if ! install -m "$perm" "$pending/new/${file##*/}" "$temp" ||
+        if ! install -m "$perm" "$pending/new/$file" "$temp" ||
            ! mv -fT "$temp" "/usr/local/$file"; then
             rm -f -- "$temp"
             break
@@ -420,7 +489,7 @@ publish_build() {
 }
 
 build_project() {
-    local url=$1 project repo clone staging build revision remote
+    local url=$1 project repo clone staging build revision remote file
     local -a files
     project=${url##*/}
     project=${project%.git}
@@ -428,11 +497,11 @@ build_project() {
     clone="$work/clone-$project"
     staging="$work/stage-$project"
     build="$work/build-$project"
-    as_user git clone "$url" "$clone" || return 1
+    as_user git clone -- "$url" "$clone" || return 1
     revision=$(as_user git -C "$clone" rev-parse --short HEAD) || return 1
     # Keep SSH push access when replacing a checkout of the same fork.
     remote=$(as_user git -C "$repo" config --get remote.origin.url 2>/dev/null) || remote=
-    if [[ ${remote%.git} == "git@github.com:jameswexler1/$project" ]]; then
+    if [[ ${remote%.git}.git == "git@github.com:${url#https://github.com/}" ]]; then
         as_user git -C "$clone" remote set-url origin "$remote" || return 1
     fi
     as_user mkdir -p "$staging/terminfo" "$build" || return 1
@@ -440,14 +509,9 @@ build_project() {
     as_user make -C "$build" || return 1
     as_user env TERMINFO="$staging/terminfo" make -C "$build" install \
         DESTDIR="$staging" PREFIX=/usr/local MANPREFIX=/usr/local/share/man || return 1
-    case "$project" in
-        st) files=(bin/st bin/st-copyout bin/st-urlhandler share/man/man1/st.1) ;;
-        dmenu) files=(bin/dmenu bin/dmenu_path bin/dmenu_run bin/stest share/man/man1/dmenu.1 share/man/man1/stest.1) ;;
-        dwm) files=(bin/dwm share/man/man1/dwm.1 share/dwm/larbs.mom) ;;
-        dwmblocks) files=(bin/dwmblocks) ;;
-        *) return 1 ;;
-    esac
+    inventory_build "$project" "$staging" files || return 1
     publish_build "$project" "$clone" "$staging" "${files[@]}" || return 1
+    for file in "${files[@]}"; do published[$file]=$project; done
     (( rebuilt += 1 ))
     log "Installed $project at $revision"
 }
@@ -1226,6 +1290,7 @@ main() {
             for project in "${packages[@]}" "${aur[@]}"; do
                 installed "$project" || (( missing += 1 ))
             done
+            if (( ${#projects[@]} )); then printf '  Build %s\n' "${projects[@]}"; fi
             printf 'GitHub preview: %d missing package names, %d custom builds.\n' "$missing" "${#projects[@]}"
         fi
         echo 'Dry run complete. No files or packages changed.'
@@ -1260,7 +1325,10 @@ main() {
 }
 
 install_steps() {
+    # Never resolve installer commands through the directory being populated.
+    local PATH=/usr/bin:/bin:/usr/sbin:/sbin
     local project index=0 start_time=$SECONDS
+    local -A published=()
     log "Spark v2 $mode for $account on $distro"
     stage "Checking tools and dependencies"
     if (( ! dots )); then
@@ -1335,7 +1403,12 @@ install_steps() {
         [[ -s $home/$project ]] || problem "Missing $project"
     done
     if (( ! dots )); then
-        for project in st dwm dmenu dwmblocks nvim setxkbmap; do
+        for project in "${!published[@]}"; do
+            if [[ $project == bin/* && ! -x /usr/local/$project ]]; then
+                problem "Missing executable /usr/local/$project"
+            fi
+        done
+        for project in nvim setxkbmap; do
             as_user sh -c 'command -v "$1"' _ "$project" >/dev/null || problem "Missing command $project"
         done
     fi
