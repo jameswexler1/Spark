@@ -33,6 +33,20 @@ beginning of the script or giving the script one of these options:
 
 ### The `progs.csv` list
 
+Both installers use [one shared list](static/progs.csv) for Arch and Artix.
+Keep the display server and its XLibre input driver out of the CSV. Spark
+selects those packages separately.
+
+| Display server | System | Packages | Source |
+| --- | --- | --- | --- |
+| Xorg | Arch or Artix | `xorg-server` | System repositories |
+| XLibre | Arch | `xlibre-xserver`, `xlibre-input-libinput` | AUR |
+| XLibre | Artix | `xlibre-xserver`, `xlibre-xf86-input-libinput` | System repositories |
+
+Spark v2 defaults to the installed server during updates. Use `--xserver xorg`
+or `--xserver xlibre` to choose explicitly. The dry run shows the selected
+packages and source.
+
 SPARK will parse the given programs list and install all given programs. Note
 that the programs file must be a three column `.csv`.
 
@@ -54,8 +68,7 @@ quotes around the whole description to ensure correct parsing.
 
 ### Git builds in Spark v2
 
-Add one G row per project to the relevant lists in `static/progs.csv`,
-`static/xlibre/archprogs.csv` and `static/xlibre/artixprogs.csv`.
+Add one G row per project to `static/progs.csv`.
 
 ```csv
 G,https://github.com/jameswexler1/browserpick.git,"opens a keyboard-driven X11 browser selector."

@@ -3,6 +3,7 @@
 # License: GNU GPLv3
 ### OPTIONS AND VARIABLES ###
 dotfilesrepo="https://github.com/jameswexler1/sparkrice.git"
+progsfile="https://raw.githubusercontent.com/jameswexler1/Spark/master/static/progs.csv"
 aurhelper="yay"
 repobranch="main"
 export TERM=ansi
@@ -72,8 +73,8 @@ echo "$name:$pass1" | chpasswd
 unset pass1 pass2
 }
 refreshkeys() {
-case "$(readlink -f /sbin/init)" in
-*systemd*)
+case "$distro" in
+arch)
 whiptail --infobox "Refreshing Arch Keyring..." 7 40
 pacman --noconfirm -S archlinux-keyring >/dev/null 2>&1
 ;;
@@ -160,9 +161,13 @@ whiptail --title "Spark Installation" \
 yes | pip install "$1"
 }
 installationloop() {
-([ -f "$progsfile" ] && cp "$progsfile" /tmp/progs.csv) ||
-curl -Ls "$progsfile" | sed '/^#/d' >/tmp/progs.csv
-total=$(wc -l </tmp/progs.csv)
+programs=$(curl -qfsSL "$progsfile") || error "Failed to fetch progs.csv."
+# Older published lists included the server. The installer now handles it.
+programs=$(printf '%s\n' "$programs" | awk -F, '
+    !/^#/ && NF >= 3 && $2 !~ /^(xorg-server|xlibre-xserver|xlibre-xserver-bootstrap|xlibre-input-libinput|xlibre-xf86-input-libinput)$/')
+[ -n "$programs" ] || error "Empty package list."
+total=$(printf '%s\n' "$programs" | wc -l)
+install_display_packages
 aurinstalled=$(pacman -Qqm)
 while IFS=, read -r tag program comment; do
 n=$((n + 1))
@@ -174,7 +179,9 @@ case "$tag" in
 "P") pipinstall "$program" "$comment" ;;
 *) maininstall "$program" "$comment" ;;
 esac
-done </tmp/progs.csv
+done <<PROGRAMS
+$programs
+PROGRAMS
 }
 putgitrepo() {
 # Downloads a gitrepo $1 and places the files in $2 only overwriting conflicts
@@ -206,20 +213,25 @@ ln -fs "/home/$name/.config/firefox/larbs.js" "$overrides"
 cat "$arkenfox" "$overrides" > "$userjs"
 chown "$name":wheel "$arkenfox" "$userjs"
 }
-handle_xserver_conflicts() {
-local conflicting_pkgs new_pkg tag
+select_display_packages() {
+    display_source=repo
+    case "$xchoice:$distro" in
+        Xorg:*) display_packages="xorg-server" ;;
+        Xlibre:arch)
+            display_source=AUR
+            display_packages="xlibre-xserver xlibre-input-libinput" ;;
+        Xlibre:artix)
+            display_packages="xlibre-xserver xlibre-xf86-input-libinput" ;;
+        *) error "Unsupported display server or distribution." ;;
+    esac
+}
+
+install_display_packages() {
+local conflicting_pkgs pkg
 if [ "$xchoice" = "Xlibre" ]; then
-conflicting_pkgs="xorg-server glamor-egl nvidia-utils xf86-video-modesetting"
-new_pkg="xlibre-xserver"
-if [ "$(readlink -f /sbin/init)" = "/usr/lib/systemd/systemd" ]; then
-tag="A" # AUR on Arch
+    conflicting_pkgs="xorg-server glamor-egl nvidia-utils xf86-video-modesetting"
 else
-tag="" # Repo on Artix
-fi
-else
-conflicting_pkgs=$(pacman -Qq | grep '^xlibre-' || true)
-new_pkg="xorg-server"
-tag="" # Always main repo for Xorg
+    conflicting_pkgs=$(pacman -Qq | grep '^xlibre-' || true)
 fi
 for pkg in $conflicting_pkgs; do
 if pacman -Qq "$pkg" >/dev/null 2>&1; then
@@ -227,14 +239,16 @@ whiptail --infobox "Removing conflicting package $pkg to allow $xchoice installa
 pacman -Rddns --noconfirm "$pkg" >/dev/null 2>&1 || error "Failed to remove $pkg. Dependencies may be blocking; remove dependent packages manually or check for issues."
 fi
 done
-if [ -n "$new_pkg" ] && [ "$tag" != "A" ] && ! pacman -Qq "$new_pkg" >/dev/null 2>&1; then
-whiptail --infobox "Pre-installing $new_pkg to resolve dependencies for $xchoice..." 7 50
-if [ "$tag" = "A" ]; then
-sudo -u "$name" $aurhelper -S --noconfirm "$new_pkg" >/dev/null 2>&1 || error "Failed to install $new_pkg from AUR."
-else
-pacman --noconfirm --needed -S "$new_pkg" || error "Failed to install $new_pkg from repos."
-fi
-fi
+for pkg in $display_packages; do
+    pacman -Qq "$pkg" >/dev/null 2>&1 && continue
+    whiptail --infobox "Installing $pkg ($display_source)..." 7 60
+    if [ "$display_source" = AUR ]; then
+        sudo -u "$name" "$aurhelper" -S --needed --noconfirm "$pkg" ||
+            error "Failed to install $pkg from AUR."
+    else
+        installpkg "$pkg"
+    fi
+done
 }
 finalize() {
 whiptail --title "All done!" \
@@ -251,19 +265,13 @@ welcomemsg || error "User exited."
 xchoice=$(whiptail --title "X Server Selection" --menu "Choose X server:" 10 60 2 \
 "Xorg" "Xorg (default)" \
 "Xlibre" "Xlibre (fork)" 3>&1 1>&2 2>&3) || error "User exited."
-if [ "$xchoice" = "Xorg" ]; then
-    progsfile="https://raw.githubusercontent.com/jameswexler1/Spark/master/static/progs.csv"
-else
-    # Detect if Arch (systemd) or Artix (non-systemd)
-    if [ "$(readlink -f /sbin/init)" = "/usr/lib/systemd/systemd" ]; then
-        progsfile="https://raw.githubusercontent.com/jameswexler1/Spark/master/static/xlibre/archprogs.csv"
-    else
-        progsfile="https://raw.githubusercontent.com/jameswexler1/Spark/master/static/xlibre/artixprogs.csv"
-        enable_gremlins
-    fi
+distro=arch
+if [ -e /etc/artix-release ] || grep -qs '^ID=artix$' /etc/os-release; then
+    distro=artix
 fi
-if [ "$xchoice" = "Xorg" ] && [ "$(readlink -f /sbin/init)" != "/usr/lib/systemd/systemd" ]; then
-    disable_gremlins
+select_display_packages
+if [ "$distro" = artix ]; then
+    if [ "$xchoice" = "Xlibre" ]; then enable_gremlins; else disable_gremlins; fi
 fi
 # Get and verify username and password.
 getuserandpass || error "User exited."
@@ -298,7 +306,6 @@ sed -i "s/-j2/-j$(nproc)/;/^#MAKEFLAGS/s/^#//" /etc/makepkg.conf
 manualinstall $aurhelper || error "Failed to install AUR helper."
 # Make sure .*-git AUR packages get updated automatically.
 $aurhelper -Y --save --devel
-handle_xserver_conflicts
 # The command that does all the installing. Reads the progs.csv file and
 # installs each needed program the way required. Be sure to run this only after
 # the user has been created and has priviledges to run sudo without a password

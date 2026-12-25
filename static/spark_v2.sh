@@ -132,6 +132,19 @@ load_packages() {
     filter_packages
 }
 
+select_display_packages() {
+    display_source=repo
+    case "$server:$distro" in
+        xorg:*) display_packages=(xorg-server) ;;
+        xlibre:arch)
+            display_source=AUR
+            display_packages=(xlibre-xserver xlibre-input-libinput) ;;
+        xlibre:artix)
+            display_packages=(xlibre-xserver xlibre-xf86-input-libinput) ;;
+        *) die "Unsupported display server or distribution." ;;
+    esac
+}
+
 plan() {
     local entry
     if [[ -z $mode ]]; then
@@ -190,7 +203,7 @@ plan() {
             fi
         fi
         manifest=progs.csv
-        [[ $server != xlibre ]] || manifest="xlibre/${distro}progs.csv"
+        select_display_packages
     fi
     (( ui_active )) || show_plan
 }
@@ -209,6 +222,7 @@ show_plan() {
     fi
     if (( ! dots )); then
         printf 'Display server %s -> %s. Package list: %s\n' "$current" "$server" "$manifest"
+        printf 'Display packages (%s): %s\n' "$display_source" "${display_packages[*]}"
         local index
         for index in "${!groups[@]}"; do
             (( selected[index] )) || printf 'Excluded from package requests: %s\n' "${groups[index]}"
@@ -279,7 +293,9 @@ resolve_packages() {
         local -n entries=$kind
         for pkg in "${entries[@]}"; do
             case $pkg in
-                xlibre-xserver-bootstrap) continue ;;
+                # Ignore display entries from older published lists.
+                xorg-server|xlibre-xserver|xlibre-xserver-bootstrap|xlibre-input-libinput|xlibre-xf86-input-libinput)
+                    continue ;;
                 python-pywal|python-pywal16)
                     if installed python-pywal || installed python-pywal16 || command -v wal >/dev/null; then continue; fi
                     pkg=python-pywal16 ;;
@@ -299,6 +315,11 @@ resolve_packages() {
             else repo_list+=("$pkg"); fi
         done
     done
+    if [[ $display_source == AUR ]]; then
+        aur_list=("${display_packages[@]}" "${aur_list[@]}")
+    else
+        repo_list=("${display_packages[@]}" "${repo_list[@]}")
+    fi
     packages=("${repo_list[@]}")
     aur=("${aur_list[@]}")
     if (( ${#aur[@]} )) && ! installed yay && ! installed yay-bin && [[ -z ${seen[yay]-} ]]; then
@@ -1378,6 +1399,8 @@ prompt_task() {
 
 main() {
     local -A repo_index=() published=() failed_packages=() reasons=()
+    local display_source
+    local -a display_packages=()
     local -a warnings=() issues=() notices=() errors=()
     local new_count=0 guidance= dot_counts= retry_requested=0 offset=0 start_time=0
     local project missing=0 tui=auto conflicts=replace
@@ -1502,9 +1525,12 @@ install_steps() {
             libx11 libxft libxinerama libxrender libxcb harfbuzz fontconfig freetype2 xorg-setxkbmap
         status "Fetching $manifest from GitHub"
         load_packages
-        if [[ $distro == artix && $server == xlibre ]] && ! installed xlibre-xserver &&
-           ! pacman -Si xlibre-xserver >/dev/null 2>&1; then
-            die "XLibre unavailable. Configure a repository providing it or choose Xorg. Testing repositories were left unchanged."
+        log "Display packages ($display_source): ${display_packages[*]}"
+        if [[ $distro == artix && $server == xlibre ]]; then
+            for project in "${display_packages[@]}"; do
+                installed "$project" || available "$project" ||
+                    die "$project unavailable. Configure a repository providing it or choose Xorg. Testing repositories were left unchanged."
+            done
         fi
         if [[ $mode == fresh ]]; then fresh_setup; fi
     else
@@ -1554,7 +1580,7 @@ install_steps() {
 }
 
 check_desktop() {
-    local item shell server_pkg=xorg-server
+    local item shell
     local -a critical=() optional=()
     shell=$(getent passwd "$account" | cut -d: -f7)
     if [[ $shell != */zsh ]]; then
@@ -1579,8 +1605,9 @@ check_desktop() {
         done
         exit 1'; then optional+=("No usable wallpaper"); fi
     if (( ! dots )); then
-        [[ $server == xlibre ]] && server_pkg=xlibre-xserver
-        installed "$server_pkg" || critical+=("$server_pkg missing")
+        for item in "${display_packages[@]}"; do
+            installed "$item" || critical+=("$item missing")
+        done
         for item in "${!published[@]}"; do
             if [[ $item == bin/* && ! -x /usr/local/$item ]]; then
                 critical+=("/usr/local/$item missing")
